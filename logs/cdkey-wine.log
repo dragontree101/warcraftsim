@@ -1,0 +1,72 @@
+0158:fixme:ver:GetCurrentPackageId (02D9FF10 00000000): stub
+0134:fixme:ntdll:NtQuerySystemInformation info_class SYSTEM_PERFORMANCE_INFORMATION
+0134:err:vulkan:vulkan_init_once Failed to load libvulkan.so.1
+0134:err:wgl:egl_init Failed to load libEGL.so.1: libEGL.so.1: cannot open shared object file: No such file or directory
+0134:fixme:d3d:wined3d_guess_card No card selector available for card vendor 0000 (using GL_RENDERER "llvmpipe (LLVM 15.0.7, 256 bits)").
+0134:fixme:d3d:wined3d_guess_card No card selector available for card vendor 0000 (using GL_RENDERER "llvmpipe (LLVM 15.0.7, 256 bits)").
+013c:err:vulkan:vulkan_init_once Failed to load libvulkan.so.1
+0164:fixme:secur32:get_cipher_algid unknown algorithm 23
+0164:fixme:secur32:get_mac_algid unknown algorithm 200, cipher 23
+ALSA lib seq_hw.c:466:(snd_seq_hw_open) open /dev/snd/seq failed: No such file or directory
+0134:err:winediag:MIDIMAP_drvOpen No software synthesizer midi port found, Midi sound output probably won't work.
+winegstreamer error: decodebin0: Your GStreamer installation is missing a plug-in.
+winegstreamer error: decodebin0: ../gst/playback/gstdecodebin2.c(4701): gst_decode_bin_expose (): /GstBin:bin0/GstDecodeBin:decodebin0:
+no suitable plugins found:
+Missing decoder: Audio Video Interleave (AVI) (video/x-msvideo)
+
+0:00:00.387144791  5659 0x666e2540 ERROR                   WINE dlls/winegstreamer/wg_parser.c:1656:wg_parser_connect: Failed to play stream.
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.416: gst_element_set_state: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.416: gst_object_unref: assertion '((GObject *) object)->ref_count > 0' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.416: gst_element_set_bus: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.416: gst_object_unref: assertion 'object != NULL' failed
+0134:fixme:quartz:mpeg_splitter_sink_query_accept Unsupported subtype {e436eb85-524f-11ce-9f53-0020af0ba770}.
+0134:fixme:quartz:mpeg_splitter_sink_query_accept Unsupported subtype {e436eb86-524f-11ce-9f53-0020af0ba770}.
+winegstreamer error: decodebin1: Your GStreamer installation is missing a plug-in.
+winegstreamer error: decodebin1: ../gst/playback/gstdecodebin2.c(4701): gst_decode_bin_expose (): /GstBin:bin1/GstDecodeBin:decodebin1:
+no suitable plugins found:
+Missing decoder: Audio Video Interleave (AVI) (video/x-msvideo)
+
+0:00:00.685090292  5659 0x666e2540 ERROR                   WINE dlls/winegstreamer/wg_parser.c:1656:wg_parser_connect: Failed to play stream.
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.714: gst_element_set_state: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.714: gst_object_unref: assertion '((GObject *) object)->ref_count > 0' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.714: gst_element_set_bus: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:25.714: gst_object_unref: assertion 'object != NULL' failed
+winegstreamer error: decodebin2: Your GStreamer installation is missing a plug-in.
+winegstreamer error: decodebin2: ../gst/playback/gstdecodebin2.c(4701): gst_decode_bin_expose (): /GstBin:bin2/GstDecodeBin:decodebin2:
+no suitable plugins found:
+Missing decoder: Audio Video Interleave (AVI) (video/x-msvideo)
+
+0:00:00.986151028  5659 0x666e2540 ERROR                   WINE dlls/winegstreamer/wg_parser.c:1656:wg_parser_connect: Failed to play stream.
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.015: gst_element_set_state: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.015: gst_object_unref: assertion '((GObject *) object)->ref_count > 0' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.015: gst_element_set_bus: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.015: gst_object_unref: assertion 'object != NULL' failed
+winegstreamer error: decodebin3: Your GStreamer installation is missing a plug-in.
+winegstreamer error: decodebin3: ../gst/playback/gstdecodebin2.c(4701): gst_decode_bin_expose (): /GstBin:bin3/GstDecodeBin:decodebin3:
+no suitable plugins found:
+Missing decoder: Audio Video Interleave (AVI) (video/x-msvideo)
+
+0:00:01.271360429  5659 0x666e2540 ERROR                   WINE dlls/winegstreamer/wg_parser.c:1656:wg_parser_connect: Failed to play stream.
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.300: gst_element_set_state: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.300: gst_object_unref: assertion '((GObject *) object)->ref_count > 0' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.300: gst_element_set_bus: assertion 'GST_IS_ELEMENT (element)' failed
+
+(wine:5659): GStreamer-CRITICAL **: 21:08:26.300: gst_object_unref: assertion 'object != NULL' failed
+0160:fixme:d3d:state_linepattern_w Setting line patterns is not supported in OpenGL core contexts.
+0164:fixme:secur32:get_cipher_algid unknown algorithm 23
+0164:fixme:secur32:get_mac_algid unknown algorithm 200, cipher 23

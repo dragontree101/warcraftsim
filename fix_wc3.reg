@@ -1,0 +1,17 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Blizzard Entertainment\Warcraft III]
+"user"="WarcraftSim"
+"roc"="V7M2ERZKMEV87XKNJFDB8TWPXH"
+"tft"="W79YYXE7N4Y9N24DWEZRFVNGTJ"
+"userkey"="V7M2ERZKMEV87XKNJFDB8TWPXH"
+"seenintro"=dword:00000001
+"installpath"="Z:\\home\\longzhe\\workspace\\wc3\\legacy-1.29"
+
+[HKEY_LOCAL_MACHINE\Software\Blizzard Entertainment\Warcraft III]
+"user"="WarcraftSim"
+"roc"="V7M2ERZKMEV87XKNJFDB8TWPXH"
+"tft"="W79YYXE7N4Y9N24DWEZRFVNGTJ"
+"userkey"="V7M2ERZKMEV87XKNJFDB8TWPXH"
+"seenintro"=dword:00000001
+"installpath"="Z:\\home\\longzhe\\workspace\\wc3\\legacy-1.29"
