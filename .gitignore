@@ -13,3 +13,5 @@ runs/
 *.w3g
 !tests/fixtures/*.w3g
 *.wgc
+logs
+third_party/*
