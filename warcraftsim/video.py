@@ -353,7 +353,9 @@ def render_replay(setup: GameSetup, replay: str | os.PathLike, out: str | os.Pat
         # needed to show every unit (harnesses with op 84); a drawn overlay is told where it is on
         # every frame (it projects positions relative to the camera, at the default zoom)
         follow_fight = follow_player is None and (setup.scenario is not None or fit_all)
-        sides = getattr(overlay, "sides", None) or []  # (a self-play game's panel: its first side is the learner)
+        # fullgame overlays carry dict sides ([{"player": …}, …], from the run's trace); EpisodeOverlay's
+        # sides are (colour, label, text colour) tuples for its panel — not players, skip them
+        sides = [s for s in getattr(overlay, "sides", None) or [] if isinstance(s, dict) and "player" in s]
         director = Director(sides[0]["player"] if sides else None, [s["player"] for s in sides] or sorted(obs.players))
         cam = setup.scenario.resolved_center() if setup.scenario is not None else (0.0, 0.0)
         dist = ZOOM_DEFAULT
