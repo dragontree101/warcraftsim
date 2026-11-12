@@ -3,6 +3,8 @@ imaging here, so the players can import it without Pillow."""
 
 from __future__ import annotations
 
+import functools
+
 from ..protocol import Observation
 
 DEAD_FLAG = 1024  # the unit flags' dead bit (an int test, not an enum operation: per unit per step)
@@ -20,27 +22,32 @@ def _features():
 
 
 def heroes(obs: Observation) -> dict[str, list]:
-    """Each player's heroes: [type, level, alive, [each ability slot's level (data.abilities order)]]."""
+    """Each player's heroes: [type, level, alive, [each ability slot's level (data.abilities order)], [its items' types]]."""
     from .features import rawcode
     out: dict[str, list] = {"0": [], "1": []}
     ua = getattr(obs, "unit_array", None)
-    if ua is not None:  # (native observations: columns of native.py; the abilities' levels at 23, 25, 27, 29)
-        for r in ua[(ua[:, 11] & HERO_FLAG) > 0].tolist():
+    if ua is not None:  # (native observations: columns of native.py; the 6 items at 17-22, the abilities' levels at
+        for r in ua[(ua[:, 11] & HERO_FLAG) > 0].tolist():  # 23, 25, 27, 29)
             if r[2] in (0, 1):
-                out[str(r[2])].append([rawcode(r[1]), r[14], int(not r[11] & DEAD_FLAG), r[23:31:2]])
+                out[str(r[2])].append([rawcode(r[1]), r[14], int(not r[11] & DEAD_FLAG), r[23:31:2],
+                                       [rawcode(v) for v in r[17:23] if v]])
         return out
     for u in obs.units:
         if u.is_hero and u.owner in (0, 1):
-            out[str(u.owner)].append([u.type, u.hero_level, int(u.alive), [lv for lv, _ in u.abilities]])
+            out[str(u.owner)].append([u.type, u.hero_level, int(u.alive), [lv for lv, _ in u.abilities],
+                                      [rawcode(v) if isinstance(v, int) else v for v in u.items if v]])
     return out
 
 
-def trace_step(t: int, obs: Observation, material: dict, orders: dict, **policy) -> dict:
-    """One step's row: `material` {player: value}, `orders` {player: Counter of order labels},
-    `policy`: value / reward / entropy, each {player: float} (the players a policy controls)."""
+def trace_step(t: int, obs: Observation, material: dict, orders: dict, upgrades: dict | None = None, **policy) -> dict:
+    """One step's row: `material` {player: value}, `orders` {player: Counter of order labels}, `upgrades` {player: {research
+    code: level}} so far (the video's panel), `policy`: value / reward / entropy, each {player: float} (the players a
+    policy controls)."""
     res = {str(p): [s.gold, s.lumber, s.food_used, s.food_cap] for p, s in obs.players.items() if p in (0, 1)}
     row = {"t": t, "game_time": round(obs.game_time, 2), "material": {str(p): round(v) for p, v in material.items()},
            "res": res, "orders": {str(p): dict(c) for p, c in orders.items()}, "heroes": heroes(obs)}
+    if upgrades is not None:
+        row["upgrades"] = {str(p): dict(v) for p, v in upgrades.items()}
     for k, v in policy.items():
         row[k] = {str(p): round(float(x), 4) for p, x in v.items()}
     return row
@@ -160,7 +167,29 @@ def _material_c(ua, values: dict, hero_level, worker_cap):
     return {0: out[0], 1: out[1]}
 
 
-def material(obs, values: dict, hero_level: float = 0.0, worker_cap: int = 0) -> dict[int, float]:
+def material(obs, values: dict, hero_level: float = 0.0, worker_cap: int = 0, mana_value: float = 0.0) -> dict[int, float]:
+    """material_units() and, with `mana_value` (--mana-value), each living unit's mana at that much a point: a spell then
+    spends material at its cast and earns it back only by what it destroys, so a wasted cast is no longer free (the
+    shaping is a potential's difference: what is best stays the same, the feedback comes at the cast; 2026-11-11, the
+    heroes spammed their spells once taught them)."""
+    out = material_units(obs, values, hero_level, worker_cap)
+    if not mana_value:
+        return out
+    ua = getattr(obs, "unit_array", None)
+    if ua is not None:  # (native observations: column 8 the mana, 9 the max mana, 11 the flags, 2 the owner)
+        if len(ua):
+            live = ((ua[:, 11] & DEAD_FLAG) == 0) & ((ua[:, 2] == 0) | (ua[:, 2] == 1)) & (ua[:, 9] > 0)
+            a = ua[live]
+            for pl in (0, 1):
+                out[pl] += mana_value * float(a[a[:, 2] == pl, 8].sum())
+        return out
+    for u in obs.units:
+        if u.owner in (0, 1) and not int(u.flags) & DEAD_FLAG and getattr(u, "max_mana", 0) > 0:
+            out[u.owner] += mana_value * float(u.mana)
+    return out
+
+
+def material_units(obs, values: dict, hero_level: float = 0.0, worker_cap: int = 0) -> dict[int, float]:
     """What each player's living units and buildings cost, times their hit points left: {0: .., 1: ..}.
     `hero_level`: a hero also counts this much for each level above the first (its cost alone does not
     grow as it levels; a dead hero counts nothing until it is revived). `worker_cap`: a player's workers
@@ -199,13 +228,19 @@ def material(obs, values: dict, hero_level: float = 0.0, worker_cap: int = 0) ->
     return out
 
 
+# units a player's unit turns into for nothing, which the tables price at 0: the source's value (an acolyte sacrificed
+# at the sacrificial pit becomes a shade; at 0 the shaping's material had read each shade as 75 lost, and an enemy's
+# as nothing to kill: 1,407 shades in fgself-200's first 3,780 undead games)
+MADE_FROM = {"ushd": "uaco"}
+
+
 def unit_values() -> dict[str, int]:
-    """What each unit type costs (gold + lumber, the game's own tables): {type id: value}."""
+    """What each unit type costs (gold + lumber, the game's own tables; MADE_FROM's at their source's): {type id: value}."""
     from ..data.mpq import GameArchives
     from ..data.objects import parse_slk
     with GameArchives() as g:
         rows = parse_slk(g.read("Units\\UnitBalance.slk").decode("latin-1"))
-    out = {}
+    out, by_code = {}, {}
     for r in rows:
         oid = r.get("unitBalanceID", "")
         if len(oid) != 4:
@@ -215,7 +250,38 @@ def unit_values() -> dict[str, int]:
         except ValueError:
             continue
         if v > 0:
-            out[str(int.from_bytes(oid.encode("latin-1"), "big"))] = v
+            out[str(int.from_bytes(oid.encode("latin-1"), "big"))] = by_code[oid] = v
+    for made, src in MADE_FROM.items():
+        if src in by_code and str(int.from_bytes(made.encode("latin-1"), "big")) not in out:
+            out[str(int.from_bytes(made.encode("latin-1"), "big"))] = by_code[src]
+    return out
+
+
+@functools.lru_cache(maxsize=1)
+def research_values() -> dict[str, tuple[int, int]]:
+    """Each research's cost (gold + lumber, the game's own tables, unscaled as unit_values): {code: (its first level's,
+    the step each further level adds)}; level n costs first + (n - 1) * step (iron forged swords 150, 350, 550)."""
+    from ..data.mpq import GameArchives
+    from ..data.objects import parse_slk
+    with GameArchives() as g:
+        rows = parse_slk(g.read("Units\\UpgradeData.slk").decode("latin-1"))
+
+    def num(r: dict, k: str) -> int:
+        try:
+            return int(float(r.get(k) or 0))
+        except ValueError:
+            return 0
+    return {r["upgradeid"]: (num(r, "goldbase") + num(r, "lumberbase"), num(r, "goldmod") + num(r, "lumbermod"))
+            for r in rows if len(r.get("upgradeid") or "") == 4}
+
+
+def research_material(research: dict, table: dict) -> float:
+    """What a player's finished research cost ({code: level}, trace.Production's): each level up to the one it has."""
+    out = 0.0
+    for code, level in research.items():
+        first, step = table.get(code, (0, 0))
+        n = max(int(level), 0)
+        out += n * first + step * n * (n - 1) / 2
     return out
 
 

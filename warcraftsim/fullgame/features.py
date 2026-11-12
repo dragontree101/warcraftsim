@@ -670,10 +670,12 @@ _KINDS: dict | None = None
 def _kinds() -> dict:
     """herodata.unit_kinds (undead, mechanical, ancient) and SPELL_IMMUNE as isin's sorted codes, once."""
     global _KINDS
-    if _KINDS is None:
-        _KINDS = {k: codes(v) for k, v in _mod("herodata").unit_kinds().items()}
-        _KINDS["immune"] = codes(SPELL_IMMUNE)
-    return _KINDS
+    got = _KINDS
+    if got is None:  # (made whole, then published: an actor's game threads share it, and one had been able to get it
+        got = {k: codes(v) for k, v in _mod("herodata").unit_kinds().items()}  # without "immune" yet)
+        got["immune"] = codes(SPELL_IMMUNE)
+        _KINDS = got
+    return got
 
 
 def spell_targets(order: int, rows: np.ndarray, player: int) -> np.ndarray:
@@ -1540,6 +1542,21 @@ class View:
             else:
                 self.assign[unit] = res
                 self.added(unit)
+
+    def place_levels(self, levels: dict[int, int], enemy: dict[int, int] | None = None) -> None:
+        """Research levels the player has without a research event (a late start's, set by SetResearch: late.levels;
+        upgrade id -> level): View.levels (the costs, the tech mask, --obs-full's own units' upgrades) and the global
+        features' upgrades, as step() sets both from an event. Until 2026-11-12 a late start set View.levels alone, and
+        its upgrades read 0 in the input for the whole game but for a level researched after it (90% of the real-map
+        states' sides hold research). `enemy`: the other player's (--obs-full: its units' upgrades, obsfull's
+        enemy_levels, which only its research events set)."""
+        self.levels.update({int(k): int(v) for k, v in levels.items()})
+        for code, lv in levels.items():
+            k = self.enc.upgrade_index.get(int(code))
+            if k is not None:
+                self.upgrades[k] = int(lv) / 3.0
+        if enemy and OBS_FULL:
+            _mod("obsfull").place_enemy_levels(self, enemy)
 
     def added(self, unit: int) -> None:
         """A unit's entry put in assign, mine_of or last_order: unless it is among the living units of the view's last
