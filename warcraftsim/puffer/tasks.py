@@ -390,7 +390,11 @@ TASKS: dict[str, Callable[[], Task]] = {
         _micro_task(("hrif",) * 3 + ("hfoo",) * 3, ("hrif",) * 3 + ("hfoo",) * 3,
                     max_units=6, name="footmen6", max_game_seconds=120),
         description="3 riflemen + 3 footmen vs the same (scripted); per unit: noop/stop/move/attack.",
-        train_defaults=dict(lr=0.003)),
+        # smoke2 (lr 0.003 alone, whole-batch minibatch, replay_ratio 1) never moved: entropy stayed
+        # at the uniform 31.5 and old_kl read 0.0004 (footmen2's working combo: 0.066). Align the
+        # optimisation dynamics with footmen2's (updates/epoch = 4 splits × replay 4 = 16), keep
+        # lr at the 18-head value, and halve the decision rate so per-step signal doubles.
+        train_defaults=dict(lr=0.003, minibatch=192, replay_ratio=4.0, step_seconds=0.5)),
     "mirror_mix": lambda: _mirror_task(),  # defined below
 }
 
