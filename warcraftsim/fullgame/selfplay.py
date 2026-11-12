@@ -68,7 +68,7 @@ from . import featnative
 from . import macros
 from . import techtree
 from .featnative import addr as _faddr, lib as _featlib, to_f16, to_f32_into as _to_f32_into
-from .trace import DEAD_FLAG, Production, material, trace_step, unit_values  # noqa: F401
+from .trace import DEAD_FLAG, Production, material, research_material, research_values, trace_step, unit_values  # noqa: F401
 from .play import unit_rows
 from .model import FullGameNet, act, adapt_config, anchor_kl, arch_key, evaluate, fine_head, load, point_parts, trained
 from .teacher import Teacher, lumber_short, pace as teacher_pace
@@ -1277,6 +1277,9 @@ def merge_labels(step: dict, y: dict, teach: bool = False) -> None:
     n = step["n_own"]
     if teach:
         step["y_teach"] = (step.get("y_teach", np.zeros(n, bool)) | (y["y_order"][:n] > 0))
+    elif "y_teach" in step:  # (a unit this one labels anew is no lesson: the builder's label after the teacher's on the
+        step["y_teach"] = step["y_teach"] & ~(y["y_order"][:n] > 0)  # same unit, a building's mix lesson and its next
+        # target item, had kept --teach-coef's weight, ~10x a builder's label; bug finder 2026-11-10)
     if "y_order" in step:
         on = y["y_order"][:n] > 0
         for k in ("y_order", "y_ptr", "y_x", "y_y"):
@@ -1302,6 +1305,26 @@ def label_step(obs, t: int, advised: list[int], spans: dict, sts: dict, held: di
         n = step["n_own"]
         for k, v in y.items():
             step[k] = v[:n]
+
+
+def with_research(mat: dict, prod, value: float, placed: dict | None = None) -> dict:
+    """--research-value V: `mat` plus V times what each player's finished research cost (trace.research_material; the
+    game's tables). Without it an upgrade read as gold gone (the float penalty's refund at its order, then nothing) while
+    a unit read as its cost at once: the base's armies were tier 1 with ~0.4 weapon and armour levels a game, and lost
+    102 of 118 games past 18 minutes (fgself-201 against insane). `placed`: each player's levels a late start set up
+    ({player: {code: level}}, its state's: no research event, Production reset at step 2), counted as its placed units
+    are; an event's level is the game's (GetPlayerTechCount: the placed ones in it), so a level on top costs only its
+    own (without them the next level had counted every level below it at once, a windfall of the placed ones' cost)."""
+    if not value:
+        return mat
+    table = research_values()
+    out = {}
+    for p, v in mat.items():
+        levels = prod.research.get(p, {})
+        if placed and placed.get(p):
+            levels = {**placed[p], **{c: max(n, placed[p].get(c, 0)) for c, n in levels.items()}}
+        out[p] = v + value * research_material(levels, table)
+    return out
 
 
 def shaped(obs, mat: dict, penalty: float) -> dict:
@@ -1364,6 +1387,23 @@ def spells_cast(results: dict) -> dict:
     return out
 
 
+def lesson_casts(results: dict) -> dict:
+    """play.BCAgent.order_results ("Kind:order id" -> (sent, refused)) -> the policy's casts sent of the spells the spell
+    lesson teaches (--spell-lesson: teacher.SPELL_LESSONS, immolation's on and off), by order string."""
+    from .teacher import SPELL_LESSONS, TOGGLES, _spell_tables
+    table, info, ids = _spell_tables()
+    names = {info[c].order for c in SPELL_LESSONS if c in info and info[c].order}
+    names |= {n for _, on, off in TOGGLES.values() for n in (on, off)}
+    want = {ids[n]: n for n in names if n in ids}
+    out: dict = {}
+    for k, (sent, _) in results.items():
+        o = k.rpartition(":")[2]
+        name = want.get(int(o)) if o.isdigit() else None
+        if name is not None and sent:
+            out[name] = out.get(name, 0) + sent
+    return out
+
+
 def _json_or_none(line: str):
     """A JSON line, or None for one a machine reset left unfinished (NUL bytes, cut short)."""
     try:
@@ -1389,6 +1429,24 @@ def mine_scale(map_name: str) -> float:
         return float(map_rules(map_name).mine_gold)
     except Exception:  # noqa: BLE001 (another map: the real game's)
         return 1.0
+
+
+def eval_map_cfg(cfg: dict) -> dict:
+    """The settings of a game on --eval-map's map: its map, strategies (--eval-z-pool) and order costs, the rest as
+    `cfg` (whatever play_one reads by the map follows: the mine feature's scale, the research steps, the teacher's
+    pace)."""
+    return {**cfg, "map": cfg["eval_map"], "z_pool": cfg.get("eval_z_pool") or cfg.get("z_pool"),
+            "costs_array": np.asarray(cfg["eval_costs"], np.int64) if cfg.get("eval_costs") else None}
+
+
+def real_game_cfg(cfg: dict) -> dict | None:
+    """A training slot's settings for --real-share's launches ("script:ai-X (real)": the built-in AI untaxed): the real
+    game, the evaluation games' (eval_map_cfg), when --eval-map names another map than the run's and --real-map is on;
+    else None (the run's own map). Until 2026-11-10 they always played the run's map: on echofast2 a "real" launch was
+    echofast2 against the untaxed AI, and fgself-200's --real-share 0.5 never played Echo Isles' own rules."""
+    if not cfg.get("real_map", 1) or not cfg.get("eval_map") or cfg["eval_map"] == cfg.get("map"):
+        return None
+    return {**eval_map_cfg(cfg), "real_launch": True}  # (its rows say the map: play_one)
 
 
 def agent_difficulty(cfg: dict) -> str:
@@ -1496,14 +1554,15 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
     name = f"fgsp{cfg['slot']}_{wid}_{k}"
     evaluating = k >= cfg["games_per_actor"]  # an evaluation slot (--eval-games-per-actor)
     if evaluating and cfg.get("eval_map"):  # (--eval-map: its games on another map, with its costs and strategies)
-        cfg = {**cfg, "map": cfg["eval_map"], "z_pool": cfg.get("eval_z_pool") or cfg.get("z_pool"),
-               "costs_array": np.asarray(cfg["eval_costs"], np.int64) if cfg.get("eval_costs") else None}
+        cfg = eval_map_cfg(cfg)
     paired: list[tuple] = []  # an evaluation slot's next launches: one matchup for every policy in turn
     mirrored: list[tuple] = []  # (--eval-vs) the next launch against a checkpoint: the last one's races swapped
     alive = Path(cfg["run_dir"]) / "remote-eval.alive"  # (scripts/remote_eval.py: its games still arrive)
     began = time.time()
     home_cfg, map_pool = cfg, cfg.get("eval_map_pool" if evaluating else "map_pool")  # (--map-pool: each launch its map)
+    real_cfg = real_game_cfg(home_cfg) if not evaluating else None  # (--real-share's launches: --eval-map's game)
     while not stop.is_set() and os.getppid() == cfg["learner_pid"]:
+        cfg = home_cfg  # (a real launch's settings were the last launch's alone)
         if map_pool:
             cfg = {**home_cfg, "map": mapframe.draw(rng, map_pool)}
         if evaluating and cfg.get("eval_fallback", 0) > 0:  # --eval-fallback: another machine plays them while
@@ -1570,6 +1629,8 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
         adv = agent_difficulty(cfg)  # (a person's income; with --opd-share the advisor's, protocol.ShadowAI)
         slots = [Agent(races[0], handicap=cfg["handicap"], difficulty=adv), Agent(races[1], handicap=cfg["handicap"], difficulty=adv)]
         real = bool(ai.get("real"))  # the real game (the yardstick, no curriculum)
+        if real and real_cfg is not None:  # (on --eval-map's map, its costs and strategies, as the evaluation games:
+            cfg = real_cfg  # until 2026-11-10 these launches played the run's map, echofast2, the AI untaxed alone)
         curr = ai["kind"] == "ai" and "by_race" in ai  # a curriculum game (League.knobs, by the learner's race)
         key = matchup(cfg["mirror"], races[side], races[1 - side])
         if curr:
@@ -1605,7 +1666,7 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
             per_launch = min(per_launch, EVAL_PER_LAUNCH)  # to head were one matchup; evaluation's verdicts need many)
         try:
             with GameInstance(setup, name=name, timeout=120) as g:
-                if map_pool:  # (another map's positions as the process's frame reads them)
+                if map_pool and cfg is not real_cfg:  # (another map's positions as the process's frame reads them)
                     g = mapframe.framed(g, cfg["map"])
                 obs = g.start()
                 fresh = True
@@ -1749,6 +1810,7 @@ _MINE_CODES: dict = {}  # (race -> its worked mines' types, features.ECON_WORKER
 EXPANSION_ITEMS = {"htow", "ogre", "unpl", "etol", "ugol"}
 RENDER_NICE = 10  # (the run's video renderer: frame-stepped, so a lower priority only slows it; at 0 it took ~2 of the
 # 32 threads from the niced games, 6% of the machine)
+TEACH_POINT = 0.5  # (--teach-point: the teacher's lessons' place in its loss, distill_loss)
 UNTAXED_PAST = 0.25  # (--win-balance: the share of games against past snapshots left untaxed, PFSP's)
 WORKER_IDS = {int.from_bytes(c.encode(), "big") for c in WORKER_TYPES.values()}
 _FOOD: dict[int, int] = {}
@@ -2075,6 +2137,9 @@ class TargetBuilder:  # (uses protocol.Build and ImmediateOrder, imported below 
         if self.race != "human":  # (an orc frame takes no repair, not even from its builder: tested 2026-10-24; its
             # resume had been taught 140 times a game as orc, an order the game refuses; audit 6)
             return None
+        if self.teach and fx.REPAIR_MASK:  # (--econ-masks 16: the agent sends no repair to a frame, View.chores'
+            return None  # repair_ids hold finished buildings only, and the order is masked while none is damaged: the
+            # label taught an order that is never sent, 10,947 in 1,676 of fgself-201's human games; bug finder 2026-11-10)
         own = self._own_rows(obs)  # (each frame's id -> its hit points and place; from the rows)
         c = getattr(self, "_cols", _UA_COLS)
         if own is not None and c is _ROW_COLS and featnative.lib() is not None:  # (featnative.side's rows of its units
@@ -2155,7 +2220,8 @@ class TargetBuilder:  # (uses protocol.Build and ImmediateOrder, imported below 
             else:
                 shops = [u for u in obs.units if u.type == kind and u.alive]
             mine = self._mine(obs) if mine is None else mine
-            workers = [u for u in mine if u.is_worker and not u.is_structure and not fx.building(int(u.flags), u.order)]
+            workers = [u for u in mine if u.is_worker and not u.is_structure and not fx.building(int(u.flags), u.order)
+                       and u.order != _REPAIR]  # (repairing: a human builder at its frame, play.constructing)
             if not shops or not workers:
                 self.why_not = "no shop" if not shops else "no worker"
                 return None
@@ -2170,7 +2236,8 @@ class TargetBuilder:  # (uses protocol.Build and ImmediateOrder, imported below 
             away = _AWAY  # (in a mine, or loaded: refused)
             mine = self._mine(obs) if mine is None else mine
             workers = [u for u in mine if u.is_worker and not u.is_structure and not fx.building(int(u.flags), u.order)
-                       and not int(u.flags) & away]
+                       and u.order != _REPAIR and not int(u.flags) & away]  # (a human builder at its frame repairs it:
+            # its label had pulled builders off their frames, the agent commits them now, play.constructing)
             if not workers:
                 self.why_not = "no worker"
                 w = WORKER_TYPES.get(self.race)
@@ -2444,7 +2511,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
     if scenario == "late":
         if (cfg.get("late_states") and opp.get("kind") != "ai" and grpo is None and late is None and heur is None
                 and not opp.get("advise") and all(obs.players.get(s) is not None for s in (0, 1))):
-            late_start = late_game.states(cfg.get("late_states")).pick(
+            late_start = late_game.states(cfg.get("late_states"), cfg.get("late_from", 0.0)).pick(
                 cfg["map"], races, [(obs.players[s].start_x, obs.players[s].start_y) for s in (0, 1)], random)
         scenario_cmds = late_game.commands(late_start, unit_rows(obs, 0)) if late_start is not None else None
         if scenario_cmds is None:  # (no state fits, or its commands would not fit in a step)
@@ -2452,9 +2519,11 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         else:
             for d in (zs, zm, made, builders, trackers, viol):
                 d.clear()
+            for s, bot in bots.items():  # (the first drawn targets' inputs too, --late-z or not: cleared only with it
+                # until 2026-11-10, a late start's views had kept them, a target seen and never paid, and the balance's
+                # tax counted them: 840 of fgself-201's first 1,524 late starts had drawn one; even_out below)
+                bot.view.z, bot.view.zmask, bot.view.forbid, bot.view.mix_target = None, None, None, {}
             if cfg.get("late_z"):
-                for s, bot in bots.items():
-                    bot.view.z, bot.view.zmask, bot.view.forbid, bot.view.mix_target = None, None, None, {}
                 for s in trajs if pool is not None else ():
                     st = late_game.plan_target(late_start, s, pool["items"][races[s]],
                                                _MERCENARIES if fx.NEUTRAL == 2 else (), trainable_units(),
@@ -2465,7 +2534,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                         made[s] = {}
                         if cfg.get("z_build"):
                             builders[s] = TargetBuilder(cfg, vocab, s, zs[s], random.Random())
-                even_out()
+            even_out()  # (the balance told the targets the game has)
     # the scenario "base2" (scenarios.py): the agents' sides (bots: not the built-in AI's, not the hand-written player's)
     # start with their naturals running. Its state, in late.py's form, goes the late start's way below: steps 0 to 2 set it
     # up, no side acts before step 2, so the shaping's potential and Production start from it (no gift in the first reward,
@@ -2503,7 +2572,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                             upgrades=bool(cfg.get("upgrade_lesson", 0)), creep=int(cfg.get("creep_lesson", 0)),
                             pace=cfg.get("lesson_time_scale") or teacher_pace(cfg["map"]),
                             hunt=int(cfg.get("hunt_lesson", 0) == 1 or (cfg.get("hunt_lesson", 0) == 2
-                                     and opp.get("kind") in ("self", "past", "exploiter"))))
+                                     and opp.get("kind") in ("self", "past", "exploiter"))),
+                            spells=float(cfg.get("spell_lesson", 0.0) or 0.0))
                  for s in trajs if keys[s] == "current"}
                 if cfg.get("teach") and replay is None else {})
     # --teach-heuristic: a target drawn from the hand-written player's games (strategy.from_demos names the strategy) is
@@ -2537,7 +2607,11 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         rec["shared_noise"] = shared_noise
     values, scale = cfg["values"], cfg["shaping_scale"]
     shaping = opp.get("shaping", cfg["shaping"])  # (the potential goes back to 0 with the weight it was paid with)
-    mat = material(obs, values, cfg.get("hero_level_value", 0.0), cfg.get("worker_cap", 0))
+    # (--research-value: a late start's research levels, set up with no event, count as its placed units do)
+    placed_research = ({s: dict(late_start["sides"][s].get("research") or {}) for s in (0, 1)}
+                       if late_start is not None and cfg.get("research_value") else None)
+    mat = with_research(material(obs, values, cfg.get("hero_level_value", 0.0), cfg.get("worker_cap", 0),
+                                 cfg.get("mana_value", 0.0)), prod, cfg.get("research_value", 0.0), placed_research)
     pot = shaped(obs, mat, cfg.get("float_penalty", 0.0))
     phi = {s: (pot[s] - pot[1 - s]) / scale for s in trajs}  # at the last recorded state
     ret = {s: 0.0 for s in trajs}
@@ -2585,8 +2659,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
             if s in bots:
                 bots[s].view.reserve = b.reserve
         sts = {s: bot.observe(obs, t, rows) for s, bot in bots.items()}
-        if capture_at is not None:  # (--late-capture: the research so far, then the state at its minute)
+        if capture_at is not None or record:  # (the research so far: --late-capture's state, a video's upgrades)
             late_game.note_research(research_seen, obs.events, rows)
+        if capture_at is not None:  # (--late-capture: the state at its minute)
             if obs.game_time >= capture_at:
                 captured = late_game.capture(rows, obs.players, races, cfg["map"], research_seen, obs.game_time,
                                              {u: r for b in bots.values() for u, r in b.view.assign.items()}, mat)
@@ -2625,11 +2700,14 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         if record:
             chose = {s: Counter(fx.order_label(*bots[s].orders[int(c)], names) for c in r["order"] if c)
                      for s, r in zip(live, results) if r is not None}
-            trace.append(trace_step(t, obs, mat, chose, value={s: r["value"] for s, r in zip(live, results) if r},
+            trace.append(trace_step(t, obs, mat, chose, upgrades=research_seen,
+                                    value={s: r["value"] for s, r in zip(live, results) if r},
                                     entropy={s: r["entropy"] for s, r in zip(live, results) if r}))
         for s, tc in teachers.items():  # (--teach: never carried out, the side's step just recorded labelled; every
             # step: a lesson the mask allows only on the step the player can pay (a first hero, an altar, the army mix)
             # lost 40-90% of them every other step; audit 6)
+            if tc.spells > 0:  # (--spell-lesson: the units' buffs from every step's events, immolation's state)
+                tc.note_buffs(obs.events)
             if s in spans and trajs[s].steps:
                 av, oix = sts[s].get("avail"), bots[s].enc.order_index
                 can = (None if av is None else  # (the units the policy could train now: the army mix teaches only those)
@@ -2643,6 +2721,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                 # View.step's set of them; read only)
                 tc.busy, tc.levels = bots[s].view.busy, bots[s].view.levels  # (audit 16's lessons: idle buildings,
                 # research levels; read only)
+                if tc.spells > 0:  # (--spell-lesson: an order the policy could give now, in the vocabulary's form and
+                    tc.order_ok = lambda oid, k, av=av, oix=oix: ((c := oix.get((oid, k))) is not None  # its mask)
+                                                                  and (av is None or bool(av[c])))
                 c = tc.commands(rows, obs.players.get(s), obs.game_time, t, can, getattr(bots[s].view, "pickers", ()))
                 q = obs.players.get(s)
                 if c and q is not None:
@@ -2704,9 +2785,10 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
             rec["spans"].append(dict(spans))
             rec["res"].append({s_: list(bots[s_].sent_resources) for s_ in spans})
         obs = g.step(cmds)
-        if late_start is not None and t == 0:  # (the views learn the state's research levels: View.levels, which only
-            for s in bots:                      # research events set)
-                bots[s].view.levels.update(late_game.levels(late_start, s))
+        if late_start is not None and t == 0:  # (the views learn the state's research levels, their own and the other
+            for s in bots:                      # side's: View.levels, the inputs' upgrades and --obs-full's enemy levels,
+                # which only research events set; View.place_levels)
+                bots[s].view.place_levels(late_game.levels(late_start, s), late_game.levels(late_start, 1 - s))
         elif late_given:  # (the harvesters' jobs the game took: the views' assignments, before the agents' own orders')
             for s, given_s in late_given.items():
                 late_game.noted(bots[s].view, given_s, obs.command_results[late_at:late_at + len(given_s)])
@@ -2758,7 +2840,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         for s, tk in trackers.items():  # (--z-modes: evaluation games too, their rows' report)
             p_ = obs.players.get(s)
             viol[s] = tk.step(rows_next, obs.events, p_.food_used if p_ is not None else 0, obs.game_time)
-        mat = material(obs, values, cfg.get("hero_level_value", 0.0), cfg.get("worker_cap", 0))
+        mat = with_research(material(obs, values, cfg.get("hero_level_value", 0.0), cfg.get("worker_cap", 0),
+                                     cfg.get("mana_value", 0.0)), prod, cfg.get("research_value", 0.0), placed_research)
         pot = shaped(obs, mat, cfg.get("float_penalty", 0.0))
         if obs.game_over or t >= cfg["max_steps"]:
             break
@@ -2866,6 +2949,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
            if side in bots and getattr(bots[side], "order_results", None) else {}),
         **({"map": cfg["map"], "base": "left" if obs.players[side].start_x < fx.MAP_CX else "right"}
            if (cfg.get("map_pool") or cfg.get("eval_map_pool")) and obs.players.get(side) is not None else {}),
+        **({"map": cfg["map"]} if cfg.get("real_launch") else {}),  # (--real-share's launches on --eval-map's map)
         **({"scenario": scenario} if scenario else {}),
         **({"late_minute": late_start["minute"]} if scenario == "late" else {}),  # (the state's minute)
         **({"late_replay": late_start["replay"]} if scenario == "late" and late_start.get("replay") else {}),
@@ -2873,6 +2957,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({"late_captured": captured["minute"]} if captured else {}),  # (--late-capture: this game's state at it)
         **({"spells": cast} if fx.SPELLS and side in bots and (cast := spells_cast(getattr(bots[side], "order_results", {})))
            else {}),  # (--spells: the learner's casts of each, sent to the game; audit 13 found no way to tell)
+        **({"spell_casts": sc} if cfg.get("spell_lesson") and side in bots
+           and (sc := lesson_casts(getattr(bots[side], "order_results", {}))) else {}),  # (--spell-lesson: the taught
+        # spells' casts the learner sent, its own; "taught" counts the lessons, "spell <ability>")
         **({"z_t": {c: round(v) for c, v in zs[side]["t"].items()},
             "z_made": {c: round(v) for c, v in made[side].items()}} if side in zs else {}),
         **({"z_mix_gap": round(strat.mix_gap(prod.trained[side], zs[side]), 3),
@@ -3441,13 +3528,19 @@ class League:
     def write(self) -> None:
         spec = self.run_dir / "league_spec.json"
         tmp = spec.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.spec(self.real_share)))
+        drawn = self.spec(self.real_share)
+        tmp.write_text(json.dumps(drawn))
         tmp.replace(spec)
+        # (a member's "weight": its chance in the agents' games as the spec draws it: PFSP over the smoothed scores with
+        # its floor, the fixed members' share. pfsp_weight of the raw score had shown an unplayed snapshot at 1.0 and one
+        # won 4 of 4 at 0.0, while the spec drew them at a half's weight and at the 0.05 floor: the dashboard's column
+        # read as if the newest snapshot took the past's games)
+        share = {a["name"]: a["p"] for a in drawn["agents"] if a.get("kind") == "past"}
 
         def row(m: Member) -> dict:
             p = m.win_rate()
             return {"name": m.name, "steps": m.steps, "games": m.games, "wins": m.wins, "losses": m.losses,
-                    "draws": m.draws, "win_rate": p, "weight": pfsp_weight(p, self.pfsp) if m.path else None,
+                    "draws": m.draws, "win_rate": p, "weight": share.get(m.name) if m.path else None,
                     "path": m.path, "recent": m.recent}
         summary = {"pfsp": self.pfsp, "members": [row(m) for m in [*self.scripts.values(), *self.real.values(), *self.past]],
                    "self": row(self.self_member), "level": {f"{n}|{r}": v for (n, r), v in self.level.items()},
@@ -3700,10 +3793,19 @@ def distill_loss(net: FullGameNet, ev: dict, mb: dict, autocast, teach_scale: fl
     teach = torch.zeros((), device=out.device)
     if teach_scale and "y_teach" in mb:  # (the heuristic teacher's lessons: rare, their own weight, --teach-coef)
         tm = (mb["y_teach"] & mb["own"] & (lp_y > -1e4)).float()
+        # (a lesson's place too, as the labels' l_pt: the hall at the natural, the camp's attack-move, the altar's spot,
+        # the tree to chop. Without it a point lesson's order had --teach-coef and its place only --opd-coef's share
+        # of l_pt, ~10-20x less: the policy learned "build a hall" and built it at home; bug finder 2026-11-10)
+        # (--teach-point W: the place's weight; 0: as before 2026-11-10, the order and the pointer only)
+        t_pt = torch.zeros((), device=out.device)
+        if TEACH_POINT > 0:
+            t_pt = _masked_ce(xl, y_x, tm) + _masked_ce(yl, y_y, tm)
+            if y_f is not None and fine_head(net):
+                t_pt = t_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, tm)
         if norm == "units":
-            teach = (-(lp_y * tm).sum() + _masked_ce(ptr, mb["y_ptr"], tm) * tm.sum()) / denom
+            teach = (-(lp_y * tm).sum() + (_masked_ce(ptr, mb["y_ptr"], tm) + TEACH_POINT * t_pt) * tm.sum()) / denom
         else:
-            teach = -(lp_y * tm).sum() / tm.sum().clamp(min=1) + _masked_ce(ptr, mb["y_ptr"], tm)
+            teach = -(lp_y * tm).sum() / tm.sum().clamp(min=1) + _masked_ce(ptr, mb["y_ptr"], tm) + TEACH_POINT * t_pt
         out = out + teach_scale * teach
     return out, acc, teach.detach()
 
@@ -4120,6 +4222,10 @@ class Intake:
         self.read = 0  # (messages read ahead since the last stats())
         self.read_steps = 0
         self.seconds = 0.0  # (spent reading them)
+        # (a read ahead that failed: the queue's error, raised by get() after the messages read before it, where the
+        # collect loop had met it. Raised inside the update it had read as a CUDA-graph failure: the batch's minibatches
+        # applied so far, then the eager update again over the same batch, and the graphs gone for the run)
+        self.error: BaseException | None = None
 
     @staticmethod
     def _steps(msg) -> int:
@@ -4132,6 +4238,9 @@ class Intake:
             msg = self.pending.popleft()
             self.steps -= self._steps(msg)
             return msg
+        if self.error is not None:
+            e, self.error = self.error, None
+            raise e
         return self.q.get(timeout=timeout)
 
     def fill(self, seconds: float, wait: bool = False) -> None:
@@ -4139,7 +4248,7 @@ class Intake:
         time asleep. `wait` (the update waiting for the GPU): back as soon as one message is read (the caller polls the
         GPU between); none read, asleep for the rest as well (no spinning once a batch waits)."""
         end = time.monotonic() + seconds
-        while self.ahead and self.steps < self.limit:
+        while self.ahead and self.steps < self.limit and self.error is None:
             left = end - time.monotonic()
             if left <= 0:
                 return
@@ -4147,6 +4256,9 @@ class Intake:
             try:
                 msg = self.q.get(timeout=left)
             except queue.Empty:
+                break
+            except Exception as e:  # noqa: BLE001 (the queue's: the collect loop's to meet, get())
+                self.error = e
                 break
             self.pending.append(msg)
             n = self._steps(msg)
@@ -5035,6 +5147,9 @@ def main(argv: list[str] | None = None) -> int:
                     "training games give their state at a game minute drawn in --late-minutes, a line of the run's "
                     "late-states.jsonl (none from a decided game or a late start)")
     ap.add_argument("--late-minutes", default="8,16", help="--late-capture: the range of the game minute captured")
+    ap.add_argument("--late-from", type=float, default=0.0, help="the late starts: only --late-states' states captured at "
+                    "this game minute or later (0: all). The base loses past 18 minutes (102 of 118 losses against insane, "
+                    "fgself-201), and --late-minutes 8,16 were set for echofast2, where those were late")
     ap.add_argument("--late-states", default="", help="the scenario \"late\" (--scenarios ...,late): the files of "
                     "captured states it starts from (comma-separated; each read again for new lines every 10 minutes), "
                     "a state of the game's map and races whose start locations are the game's. PATH:W: that file's "
@@ -5070,6 +5185,13 @@ def main(argv: list[str] | None = None) -> int:
                     "lately (teacher.py; ties at 40 minutes with the winner's army at a dead main: scripts/hunt_probe.py); 2: only "
                     "in games between agents (the ties are there; fgself-175's lesson in every game cost ~9 points "
                     "against insane)")
+    ap.add_argument("--spell-lesson", type=float, default=0.0, help="X (with --teach): the hero spell lesson: a hero's "
+                    "area spell (blizzard, flame strike, shockwave, impale, carrion swarm, breath of fire, ...), nova "
+                    "(thunder clap, war stomp, fan of knives, ...), immolation, or spell on an enemy hero (mana burn, "
+                    "hex, sleep, entangling roots, ...), when a person would cast it (3 units in its area in reach; "
+                    "immolation on in a fight, off after; an enemy hero in reach), labelled with chance X at most every "
+                    "10 s a hero's spell (teacher.SPELL_LESSONS; the masks allow them, the policy gave them ~1e-4-1e-3 "
+                    "of its probability there: 2026-11-11). 0: none")
     ap.add_argument("--militia-lesson", type=int, default=0, help="1 (with --teach): human's militia lesson: militia "
                     "and no enemy unit near them nor a hall, the hall ends the town bell (audit 16: militia idled, their "
                     "back to work refused, in 175 of 207 human games)")
@@ -5343,6 +5465,9 @@ def main(argv: list[str] | None = None) -> int:
                     "slot's too, so its income: not insane, which doubles it)")
     ap.add_argument("--real-share", type=float, default=0.1, help="with a curriculum: the share of launches against "
                                                                    "the built-in AI that play the real game (the yardstick)")
+    ap.add_argument("--real-map", type=int, default=1, help="1: --real-share's launches play --eval-map's game when it "
+                    "names another map (its map, costs and --eval-z-pool), as the evaluation games; 0: the run's map with "
+                    "the AI untaxed (every run before 2026-11-10: on echofast2 they never played Echo Isles' own rules)")
     ap.add_argument("--curriculum-mode", default="hp", choices=("hp", "delay", "tax"),
                     help="the curriculum's knobs (League): the learner's hit points then the AI's late start, the "
                          "late start alone, or a tax on the AI's income")
@@ -5357,6 +5482,12 @@ def main(argv: list[str] | None = None) -> int:
                     "its past snapshots that fit (this map's point bins, the same orders) with their records, "
                     "and its curriculum levels and balance (scripts/selfplay_fork.py: the parent's)")
     ap.add_argument("--pfsp", default="hard")
+    ap.add_argument("--research-value", type=float, default=0.0, help="the shaping's material also counts this times what "
+                    "each player's finished research cost (each level, the game's tables): an upgrade reads as what it "
+                    "bought, as a unit does, not as gold gone (0: off; the base made ~0.4 weapon and armour levels a game "
+                    "and lost 102 of 118 games past 18 minutes against insane)")
+    ap.add_argument("--mana-value", type=float, default=0.0, help="each living unit's mana counts this much material a point in the shaping's potential: a spell spends it at its cast and earns it back by what it destroys, so a wasted cast is no longer free (0: off; the heroes spammed their spells once --spell-lesson taught them, fgself-208/209)")
+    ap.add_argument("--teach-point", type=float, default=0.5, help="the weight of a lesson's place (x, y, the fine sub-cell) in the teacher's loss (--teach); 0: the order and the pointer only, as before 2026-11-10 (7dfea5b; fgself-203 with it: 33%% head to head against fgself-197)")
     ap.add_argument("--pfsp-data", type=float, default=0.0, help="PFSP with data (the league plan's item 6): this share of the games against past snapshots untaxed under --win-balance (0: 0.25, as before), and those with a target or in a scenario count in the snapshots' records too (their bias is about the same against each); before, ~1%% of them reached the records (taxed, a target, a scenario each took a game out) and PFSP drew the league about evenly")
     ap.add_argument("--batch-steps", type=int, default=8192, help="agent steps per update")
     ap.add_argument("--minibatch", type=int, default=256)
@@ -5541,6 +5672,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--note", default="", help="the run's notes (notes.md); with --resume, why it was restarted (the "
                                                 "restart's marker on the dashboard's charts)")
     args = ap.parse_args(argv)
+    global TEACH_POINT
+    TEACH_POINT = float(args.teach_point)  # (--teach-point: distill_loss)
     if exploiter_launch_share(args.exploiter_share, args.league_exploiters, args.league_exploiter_share) >= 1.0:
         ap.error("--exploiter-share plus --league-exploiters x --league-exploiter-share must stay below 1 (the "
                  "agents' and the built-in AI's launches get what is left)")
@@ -5554,6 +5687,12 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(e))
     if len(args.late_minutes.split(",")) != 2:
         ap.error("--late-minutes: two game minutes, the capture's range (8,16)")
+    if args.late_from > 0 and "late" in args.scenarios.split(","):  # (--late-from: the states that pass it now, said at
+        # the start: a late start none fits plays a game from minute 0, silently; the captures so far were at 8-16)
+        got = late_game.count_from([x for x in args.late_states.split(",") if x], args.map, args.late_from)
+        print(f"--late-from {args.late_from:g}: {sum(got.values())} states of {args.map} at that minute or later now ("
+              + ", ".join(f"{Path(f).parent.name}/{Path(f).name} {n}" for f, n in got.items()) + ")"
+              + ("; WARNING: no late start until a listed file has some" if not sum(got.values()) else ""), flush=True)
     if args.learner_intake and not args.update_pause_ms > 0:
         ap.error("--learner-intake reads the actors' queue in the update's pauses: --update-pause-ms above 0")
     fx.ACTIVE_F = args.features  # (the cloning loss's data workers fork from here: they inherit it)
@@ -5893,6 +6032,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"league: {name} added for good", flush=True)
     league.write()
     publish(net, resumed["update"] if resumed else 0, run_dir)
+    # --obs-fade / --memory-fade: only for a network that has never seen the new entities. A fork of a run that faded them in
+    # (its start weights' bias near 0) had them hidden again from its update 0 for the fade's length (every fork of
+    # fgself-197 spent ~600 updates nearly blind to corpses, items and area spells; 2026-11-10)
+    def _faded(key: str) -> bool:
+        if not args.start_weights:
+            return False
+        try:
+            b = torch.load(args.start_weights, map_location="cpu", weights_only=False)["model"].get(key)
+        except (OSError, RuntimeError, KeyError):
+            return False
+        return b is not None and float(b.max()) > -1.0
+    obs_fade_on = args.obs_fade > 0 and bool(net.config.get("obsfull")) and not _faded("kind_bias")
+    memory_fade_on = args.memory_fade > 0 and bool(net.config.get("ghost")) and not _faded("ghost_bias")
+    if args.obs_fade > 0 and net.config.get("obsfull") and not obs_fade_on:
+        print("--obs-fade: the start network already sees the new entity kinds (its bias ~0): no fade", flush=True)
     x_update = x_since = 0  # the exploiter's updates (its weights' version), and since its last restart
     if x_init is not None and resumed is not None:  # (the exploiters' restarts from the run's starting weights: on a
         got = run_start_state(run_dir, net, device)    # resume `net` held --init's when x_init was taken, and the
@@ -5940,15 +6094,15 @@ def main(argv: list[str] | None = None) -> int:
            "actors": args.actors, "values": unit_values(), "shaping": args.shaping, "shaping_scale": args.shaping_scale,
            "shaping_decay": args.shaping_decay,
            "tie_break": args.tie_break, "tie_value": args.tie_value, "compile": bool(args.compile), "native_obs": bool(args.native_obs),
-           "real_share": args.real_share, "infer_batch": 64, "infer_streams": args.infer_streams, "infer_pipeline": args.infer_pipeline,
+           "real_share": args.real_share, "real_map": args.real_map, "infer_batch": 64, "infer_streams": args.infer_streams, "infer_pipeline": args.infer_pipeline,
            "infer_fuse": args.infer_fuse, "game_cuts": args.game_cuts, "shared_noise": args.shared_noise,
            "unit_credit": args.unit_credit, "unit_gamma": args.unit_gamma, "upgo": args.upgo,
            "hero_level_value": args.hero_level_value,
            "features": args.features, "eval_checkpoints": [str(c) for c in args.eval_checkpoints or []],
-           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
+           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
            "opsd_share": args.opsd_share, "opsd_coef": args.opsd_coef,
            "scenarios": [x for x in args.scenarios.split(",") if x], "scenario_share": args.scenario_share,
-           "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")],
+           "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value,
            "late_states": [x for x in args.late_states.split(",") if x], "late_z": args.late_z,
            "eval_ai": [d for d in args.eval_ai.split(",") if d],
            "map_geometry": [fx.STARTS, fx.BIN_RANGE],
@@ -5962,7 +6116,7 @@ def main(argv: list[str] | None = None) -> int:
            "avail_mask": bool(args.avail_mask),
            "opd_share": args.opd_share, "opd_difficulty": args.opd_difficulty,
            "costs": order_costs(vocab, args.map).tolist() if args.avail_mask else None, "max_past": args.max_past,
-           "eval_fallback": args.eval_fallback, "worker_cap": args.worker_cap, "pfsp_data": args.pfsp_data, "z_dim": fx.ZDIM, "z_pool": str(args.z_pool) if args.z_pool else "", "z_share": args.z_share, "win_balance": args.win_balance,
+           "eval_fallback": args.eval_fallback, "worker_cap": args.worker_cap, "pfsp_data": args.pfsp_data, "mana_value": args.mana_value, "z_dim": fx.ZDIM, "z_pool": str(args.z_pool) if args.z_pool else "", "z_share": args.z_share, "win_balance": args.win_balance,
            "z_reward": args.z_reward, **({"z_shop": args.z_shop} if args.z_shop else {}), "z_mix": args.z_mix, "z_mix_reward": args.z_mix_reward, "reward_parts": args.reward_parts, "z_modes": args.z_modes, "z_mode_reward": args.z_mode_reward, "z_comp": args.z_comp, "z_forbid_mask": args.z_forbid_mask, "z_winners": args.z_winners, "z_src": args.z_src, "eval_z": args.eval_z,
            "z_enforce": args.z_enforce, "z_time_scale": args.z_time_scale, "z_build": args.z_build, "z_build_labels": args.z_build_labels, "z_workers": args.z_workers,
            "grpo_share": args.grpo_share, "grpo_group": args.grpo_group, "grpo_coef": args.grpo_coef,
@@ -6002,7 +6156,9 @@ def main(argv: list[str] | None = None) -> int:
     if remote_pipes:
         from .gateway import gateway_main
         files = {"vocab": Path(cfg["vocab"]).read_text(),
-                 "z_pool": Path(cfg["z_pool"]).read_text() if cfg.get("z_pool") else None}
+                 "z_pool": Path(cfg["z_pool"]).read_text() if cfg.get("z_pool") else None,
+                 # (the real game's strategies: --real-share's launches there, real_game_cfg)
+                 **({"eval_z_pool": Path(cfg["eval_z_pool"]).read_text()} if cfg.get("eval_z_pool") else {})}
         hello = {"run": args.name, "cfg": cfg, "files": files, "start_update": cfg["start_update"],
                  "wine": {"wine": args.wine, "fsync": bool(args.fsync), "ntsync": bool(args.ntsync)}}
         from . import wire
@@ -6208,9 +6364,9 @@ def main(argv: list[str] | None = None) -> int:
             if native is not None:  # (the inference loop's statistics: rounds during the update apart)
                 native.loop.learner_busy = 1
             measured = {}
-            if args.memory_fade > 0 and net.config.get("ghost"):  # (published with the weights: the actors see it too)
+            if memory_fade_on:  # (published with the weights: the actors see it too)
                 net.ghost_bias.fill_(-8.0 * max(0.0, 1.0 - update / args.memory_fade))
-            if args.obs_fade > 0 and net.config.get("obsfull"):  # (--obs-fade: the new entity kinds, likewise)
+            if obs_fade_on:  # (--obs-fade: the new entity kinds, likewise; not in a fork of a network that sees them)
                 net.kind_bias.fill_(-8.0 * max(0.0, 1.0 - update / args.obs_fade))
             part_stats = parts_pass(net, batch_chunks, args, device) if args.reward_parts else {}  # (--reward-parts)
             if args.noise_scale > 0 and update % args.noise_scale == 0:  # (at the weights the update starts from)
