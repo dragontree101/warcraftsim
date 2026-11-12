@@ -382,6 +382,15 @@ TASKS: dict[str, Callable[[], Task]] = {
                                 # sweeps f2-*: 95% wins after ~0.2M steps
                                 train_defaults=dict(step_seconds=0.5, lr=0.01, minibatch=192, replay_ratio=4.0)),
     "selfplay_micro": _selfplay_task,
+    # 3 riflemen + 3 footmen against the same: ranged firepower behind a melee screen, the sides
+    # at their native hit points (rifleman 555, footman 790). 6 units × 3 heads = 18 action heads:
+    # KL grows with the head count, so lr stays at the 15+-head value (docs/puffer-train.md).
+    # No explicit minibatch (= the whole batch) so any --envs passes the divisibility assert.
+    "footmen6": lambda: replace(
+        _micro_task(("hrif",) * 3 + ("hfoo",) * 3, ("hrif",) * 3 + ("hfoo",) * 3,
+                    max_units=6, name="footmen6", max_game_seconds=120),
+        description="3 riflemen + 3 footmen vs the same (scripted); per unit: noop/stop/move/attack.",
+        train_defaults=dict(lr=0.003)),
     "mirror_mix": lambda: _mirror_task(),  # defined below
 }
 
