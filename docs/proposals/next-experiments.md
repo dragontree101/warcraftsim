@@ -29,14 +29,17 @@ The user: "lets make bold meaningful changes instead of small ones". Every one-f
 
 13. **It attack-moves only, so workers survive** (the user, 2026-11-12, a 40-minute orc against undead video, `fgself-212`'s game-1794489114-a8). Across `fgself-212`'s last 12 recorded games the policy gave 18,690 attack-moves (`attack (point)`) and 59 attacks on a unit; in that game none on either side (fgself-100, -182, -201 alike: under 1%). The order is in the vocabulary (class 48) and goes through; the policy gives it ~no chance, as with the spells: the built-in AI it was cloned from attacks by attack-move. On attack-move the engine picks targets by its priority (UnitData `prio`): workers 1, the lowest (a ziggurat 2, a grunt 3, a crypt fiend 4, a ghoul 5, a necropolis 6, a hero 9), so an army at the mine hits everything else first, and undead's acolytes (they mine outside the mine) live. Also seen: the crypt lord sold its free town portal (`sell item 1 (unit)` at 299.6 s, the scroll gone at 301 s; not a video bug): heroes can sell since `--full-vocab`. Ideas: a lesson for attacks on a unit (workers in reach with no enemy army near, a hurt hero, a caster), gentle, given the spells' spam; or a share of exploration on the unit-attack order.
 
+14. **A KL anchor cloned from people** (2026-11-12, AlphaStar's: a KL to the supervised human policy for all of RL, its largest gain). Our anchor is `fgself-100`, a descendant of the built-in AI's clone, and the forward KL is mass-covering: an anchor cloned from people's 1.29 games would keep the policy's mass wherever people act (expansions, attacks on a unit, spells, mixed armies) without a lesson per action. The earlier human clones played passively, but an anchor only shapes the action distribution. Feasibility (checked): `bc.py` sets the run's full vocabulary but not `--obs-full`, and people's demonstrations (`runs/fullgame/demos-human-129-maps`, 579 games, collected 2026-11-02) predate the obs-full events; so either play them back again with the events (CPU hours, no GPU) or clone without those inputs (the new kinds' -30 bias keeps them out). Then a clone from `fgself-201`'s weights (GPU, between runs) and a fork with it as `--init` at `--ref-kl 0.01`.
+
 Rejected changes worth switching on anyway (2026-11-06 review): none of the tuning knobs. `--value-tax` (correct in principle, 41% at 30M), the gentle hunt lesson and the one-item shop targets are worth trying again inside a bold run; mercenaries only once they are taught.
 
 ## Running
 
 | Run | Change | Why |
 |---|---|---|
-| next (after `fgself-212`) | late starts from minutes 16-28 (`--late-minutes 16,28 --late-from 16`) and `--research-value 1` | The late game: 102 of `fgself-201`'s 118 losses against insane come past 18 minutes (item 12) |
-| `fgself-212` (running) | `--map "(2)EchoIsles"`: every game in the real game, from `fgself-201` | Train on the game it is judged on, all the way |
+| `fgself-214` (running) | `--real-agents 0.5 --real-late-minutes 16,28 --real-late-from 16`, the run's own late-states file listed | The late game in the real game: half the games between agents start at minute 16+ of a real-map state (item 12) |
+| `fgself-213` (not kept, 60M) | `--research-value 1` on `fgself-201`'s recipe | Insane 0.68 against its start's 0.78 (-11, sliding); upgrades up, strength down |
+| `fgself-212` (not kept, 92M) | `--map "(2)EchoIsles"`: every game in the real game, from `fgself-201` | Level: insane 0.82/0.83, h2h 0.44, the peak 0.34; twice the game time |
 | `fgself-210` (stopped at 31M) | `--spell-lesson 0.25 --mana-value 1` | Casts ~25 a game; h2h 27%, insane -15: not kept |
 | `fgself-209` (stopped at 30M) | `--spell-lesson 0.25` | Spells still ~33 a game; h2h 40%, insane -10 (n.s.), gold -23: not kept |
 | `fgself-208` (stopped at 30M) | `--spell-lesson 1` | Spells spammed (~40 a game), h2h 37%, insane -13, gold -34 |
