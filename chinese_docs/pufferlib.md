@@ -1,7 +1,7 @@
 # 本项目如何用 PufferLib 做强化学习
 
 > 面向不了解 PufferLib 的读者：先讲清这个库本身，再讲本项目是怎么把它接到真实《魔兽争霸 III》上的。
-> 2026-11-11 整理，基于 `third_party/PufferLib/`、`warcraftsim/puffer/{build,train,tasks}.py` 与 `docs/puffer-train.md`。执行细节（编译、桥接、产物）见 `docs/puffer-train.md`。
+> 2026-11-11 整理，基于 `third_party/PufferLib/`、`warcraftsim/puffer/{build,train,tasks}.py` 与 `chinese_docs/puffer-train.md`。执行细节（编译、桥接、产物）见 `chinese_docs/puffer-train.md`。
 
 ## 一、PufferLib 是什么
 
@@ -48,7 +48,7 @@ PufferLib 只关心两件事：**观测多大**（`obs_size`）、**动作几个
 | `outcome` | 胜负判定 → 奖励 | `_micro_outcome`（歼灭战） |
 | `train_defaults` | 任务调优超参（注入训练器命令行） | `lr=0.01, minibatch=192, replay_ratio=4.0` |
 
-新任务 = 在 `TASKS` dict 里注册一个 lambda（见 `docs/puffer-train.md` 与此前讨论）。
+新任务 = 在 `TASKS` dict 里注册一个 lambda（见 `chinese_docs/puffer-train.md` 与此前讨论）。
 
 ### 3.2 编译层（`puffer/build.py`）——把任务"焊进"训练器
 
@@ -80,7 +80,7 @@ puffer_wc3_footmen2_<hash> train \
   --train.total_timesteps=400000 --train.minibatch_size=192 --train.lr=0.01 ...
 ```
 
-关键规则（详见 `docs/puffer-train.md`）：
+关键规则（详见 `chinese_docs/puffer-train.md`）：
 * 命令行**没给**的选项由 `Task.train_defaults` 填充；显式传参永远赢；
 * `--section.key=value` 透传任意 PufferLib 原生选项（如 `--train.gae_lambda=0.95`）；
 * 整除断言 `agents % (minibatch/horizon) == 0` 不满足直接 SIGABRT。
@@ -115,6 +115,6 @@ puffer_wc3_footmen2_<hash> train \
 
 ## 七、延伸阅读
 
-* `docs/puffer-train.md`——执行三阶段、全部参数、产物与保存时机（本文的"操作版"）
+* `chinese_docs/puffer-train.md`——执行三阶段、全部参数、产物与保存时机（本文的"操作版"）
 * `docs/训练路线图.md` 在 `discuss/`——从冒烟到整局的训练计划
 * PufferLib 官方文档：<https://puffer.ai>；源码 `third_party/PufferLib/src/pufferl.cu`（PPO 本体）与 `pufferlib/emulation/`（标准 Gym 绑定，本项目未用）
