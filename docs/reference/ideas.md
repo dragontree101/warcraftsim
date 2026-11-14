@@ -8,9 +8,10 @@ In the order they run. The code for each is in place unless it says otherwise. [
 
 | idea | from | what it is | status |
 |---|---|---|---|
-| Unit attacks | the user (2026-11-12: workers survive attack-moves) | the policy attacks a unit in <1% of its attacks; a gentle lesson or exploration for it ([next experiments](../proposals/next-experiments.md), 13) | open |
+| Unit attacks | the user (2026-11-12: workers survive attack-moves) | the policy attacks a unit in <1% of its attacks; a gentle lesson or exploration for it ([next experiments](../proposals/next-experiments.md), 13) | `--attack-lesson` built; `fgself-218` at 0.25 collapsed (the order spread to every unit); next with `--teach-floor` |
 | The heroes' spells, another way | the user (2026-11-11: heroes rarely cast) | lessons made the heroes spam their spells (`fgself-208` to `-210`). A new approach is needed | open |
 | Expansions, gentler | ours (audit 15, a bug finder 2026-11-10) | expansion lessons only when the main mine is nearly empty | open |
+| A KL anchor cloned from people | AlphaStar (its KL to the supervised human policy) | people's replays again with the obs-full events, a clone from `fgself-212`, `--init` it with `--ref-kl-mode forward-acting` | `fgself-215` (the clone as the only anchor) not kept: h2h 0.31, `fgself-100`'s pull swapped for the clone's; `fgself-216` (`--ref2`: the clone beside `fgself-100`) not kept either (burst: -5 against a null fork, narrower) |
 | Fine points around the unit | the user (2026-10-25) | a sub-cell within the chosen point bin (`--fine-points 7`) | merged, not yet in a run |
 | Fewer decisions, spatial point heads | AlphaStar (action rate), SC2LE | a "keep this order k steps" head; points on a map, not x then y | later |
 | An APM cap | ours | every unit acts every half second now | before games against people |
@@ -19,9 +20,10 @@ In the order they run. The code for each is in place unless it says otherwise. [
 
 | idea | from | result |
 |---|---|---|
-| Late starts from the late game, in the real game | ours (2026-11-12: 102 of `fgself-201`'s 118 losses past 18 minutes) | `--real-agents 0.5 --real-late-minutes 16,28 --real-late-from 16` (`fgself-214`): level, the late game unchanged; not kept |
+| Late starts from the late game, in the real game | ours (2026-11-12: 102 of `fgself-201`'s 118 losses past 18 minutes) | `--real-agents 0.5 --real-late-minutes 16,28 --real-late-from 16` (`fgself-214`): worse in the burst (0.69 against insane; human and undead fell); not kept |
+| Faster, less noisy verdicts | the user (2026-11-13) | training games as a read (`scripts/train_read.py`, drifts between days), the laptop mostly head to head (~3x), evaluation bursts on the main machine (~1,400 games an hour, paired, one window) | in use |
 | Upgrades in the shaping | ours (2026-11-12) | `--research-value 1` (`fgself-213`): more upgrades, -11 against insane; not kept |
-| Every training game in the real game | ours (bold changes) | `--map "(2)EchoIsles"` (`fgself-212`): level, at twice the game time; not kept |
+| Every training game in the real game | ours (bold changes) | `--map "(2)EchoIsles"` (`fgself-212`): read as level against a high-point start, then **best against insane** in a paired evaluation burst (0.86, +8 over `fgself-201`/142.7M): the base since 2026-11-13 |
 | Half the AI games in the real game | ours (bold changes, 2026-11-06) | `--real-share 0.5` (`fgself-201`): +11 points against insane over the continuation, kept as the base |
 | The strongest checkpoint as a league member | the user (2026-11-11) | `fgself-197`'s peak fixed in the league since `fgself-201`'s resume |
 | The heroes' spells taught | the user (2026-11-11) | `--spell-lesson`, with a mana cost or without (`fgself-208` to `-210`): the heroes cast ~25-40 spells a game, -10 to -15 against insane, not kept |
