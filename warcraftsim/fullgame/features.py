@@ -423,6 +423,7 @@ OBS_FULL = int(os.environ.get("WARCRAFTSIM_OBS_FULL", "0") or 0)
 OBS_FULL_SET = "WARCRAFTSIM_OBS_FULL" in os.environ
 OBS_F = 70  # (obsfull.OBS_F)
 A_OBS = -1  # (set_inputs: the block's first channel with OBS_FULL)
+UNIT_STATE_EVENTS = np.array([101, 102, 105])  # (obsfull's events the shim writes with the unit records: an observation's first)
 
 
 def set_inputs(v: int, privileged: bool | None = None) -> None:
@@ -662,6 +663,23 @@ def set_econ_masks(v) -> None:
     ECON_MASK, REVIVE_RESERVE, NE_LEAN = bool(v & 1), bool(v & 2), bool(v & 4)
     DETONATE_MASK, REPAIR_MASK, MILITIA_MASK, FUTILE_MASK = bool(v & 8), bool(v & 16), bool(v & 32), bool(v & 64)
     os.environ["WARCRAFTSIM_ECON_MASK"] = str(v)
+
+
+# selfplay --order-masks (fullgame/ordermasks.py; bug finder 10's refusals of fgself-224/225): orders the game
+# refuses and nothing masked. Bit 1: a unit-target spell's or ability's pointer only on the entities its AbilityData
+# targs1 lets it take (side, the caster itself, a building, air or ground, a hero, a machine, an ancient), and the
+# order only while one in view does (model.FullGameNet "omask", from the entities' features: acting and the update
+# alike). Bit 2: a toggle against its state (View.toggles: immolation, mana shield on while on, off while off, from
+# obs-full's buff events; the robo-goblin's morph and its way back by form, model.load). Bit 4 (with --valid-mask): a
+# skill learned only by a hero type that has it (herodata.order_needs: an unknown type, a hexed hero's critter, a
+# summoned clockwerk goblin learned anything). 0: none, everything as before
+ORDER_MASKS = int(os.environ.get("WARCRAFTSIM_ORDER_MASKS", "0") or 0)
+
+
+def set_order_masks(v) -> None:
+    global ORDER_MASKS
+    ORDER_MASKS = int(v or 0)
+    os.environ["WARCRAFTSIM_ORDER_MASKS"] = str(ORDER_MASKS)
 
 
 _KINDS: dict | None = None
@@ -1255,11 +1273,27 @@ class Encoder:
         view = self.view(player, sign, races)
         view.z = z  # (a strategy as the input: bc's hindsight targets)
         view.step_seconds = float(meta.get("step_seconds", 0.5))
+        # --obs-full: a recorded game's events 101-109 and items lying on the ground (people's replays, replays.py
+        # --obs-full: "obsfull", "ground"), given to the view as a live game gives them (play.BCAgent.observe): the units'
+        # state first (the shim writes it with the unit records), then the step's other events, then the corpses' and
+        # the spells' (the harness's); a game without them: none (the block's state channels, corpses, items and areas
+        # stay empty, as before)
+        xo = game.get("obsfull") if OBS_FULL else None
+        xs = _step_slices(xo[:, 0], T) if xo is not None and len(xo) else None
+        gr = game.get("ground") if OBS_FULL else None
+        gs = _step_slices(gr[:, 0], T) if gr is not None else None
         for t in range(T):
             prow = pl[ps[t]:ps[t + 1]]
             me = prow[prow[:, 1] == player]
             opp = prow[prow[:, 1] == 1 - player]
-            st = view.step(u[us[t]:us[t + 1]], me[0] if len(me) else None, ev[es[t]:es[t + 1]], t,
+            evt = ev[es[t]:es[t + 1]]
+            if xs is not None and xs[t + 1] > xs[t]:
+                x = xo[xs[t]:xs[t + 1]].astype(ev.dtype, copy=False)
+                first = np.isin(x[:, 1], UNIT_STATE_EVENTS)
+                evt = np.concatenate([x[first], evt, x[~first]])
+            if gs is not None:
+                view.ground = [tuple(r) for r in gr[gs[t]:gs[t + 1], 1:6].tolist()]
+            st = view.step(u[us[t]:us[t + 1]], me[0] if len(me) else None, evt, t,
                            opp[0] if len(opp) else None)
             n = st["n"]
             out["ent"][t, :n], out["type"][t, :n], out["cur"][t, :n] = st["ent"], st["type"], st["cur"]
@@ -2128,6 +2162,11 @@ class View:
             self.chores(rows, avail)
         if avail is not None and FUTILE_MASK:  # (--econ-masks bit 64: orders the game refuses)
             self.futile(rows, avail, t)
+        if avail is not None and ORDER_MASKS & 2:  # (--order-masks 2: a toggle against its state, ordermasks.Toggles)
+            tg = self.__dict__.get("toggles")
+            if tg is None:
+                tg = self.toggles = _mod("ordermasks").Toggles(enc)
+            tg.step(rows, player, events, avail)
         if avail is not None and SHOP_ITEMS:  # (--shop-items: a slot's use only in a form an item held there takes)
             self.item_slots(rows, avail)
         if avail is not None and FULL_VOCAB and enc.vocab.get("full_vocab"):  # (--full-vocab: its orders only while a

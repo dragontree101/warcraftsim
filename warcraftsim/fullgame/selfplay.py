@@ -70,7 +70,8 @@ from . import techtree
 from .featnative import addr as _faddr, lib as _featlib, to_f16, to_f32_into as _to_f32_into
 from .trace import DEAD_FLAG, Production, material, research_material, research_values, trace_step, unit_values  # noqa: F401
 from .play import unit_rows
-from .model import FullGameNet, act, adapt_config, anchor_kl, arch_key, evaluate, fine_head, load, point_parts, trained
+from .model import (FullGameNet, act, adapt_config, anchor_kl, arch_key, evaluate, fine_head, load, point_parts,
+                    pointer_label_ok, trained)
 from .teacher import Teacher, lumber_short, pace as teacher_pace
 from ..native import unit_from_row
 from .neutral import MERCENARIES as _MERCENARIES
@@ -789,6 +790,7 @@ def inference_main(cfg: dict, conns: list, stop, in_thread: bool = False) -> Non
     fx.set_fine(int(cfg.get("fine_points", 0) or 0))  # (--fine-points: the point indices)
     fx.set_macros_off(str(cfg.get("macros_off") or "").split(","))
     fx.set_econ_masks(cfg.get("econ_masks", 0))
+    fx.set_order_masks(cfg.get("order_masks", 0))  # (--order-masks: the view's toggles; the networks' own from load)
     fx.set_value_tax(cfg.get("value_tax", 0))  # (--value-tax: the rows' width)
     nets = Nets(cfg, device)
     while nets.current is None and not stop.is_set() and alive():
@@ -1387,6 +1389,13 @@ def spells_cast(results: dict) -> dict:
     return out
 
 
+def attack_counts(results: dict) -> dict:
+    """play.BCAgent.order_results -> the attacks sent: "unit" (on a unit), "point" (attack-moves); none sent: {}."""
+    from .teacher import ATTACK
+    out = {"unit": results.get(f"TargetOrder:{ATTACK}", (0, 0))[0], "point": results.get(f"PointOrder:{ATTACK}", (0, 0))[0]}
+    return out if out["unit"] or out["point"] else {}
+
+
 def lesson_casts(results: dict) -> dict:
     """play.BCAgent.order_results ("Kind:order id" -> (sent, refused)) -> the policy's casts sent of the spells the spell
     lesson teaches (--spell-lesson: teacher.SPELL_LESSONS, immolation's on and off), by order string."""
@@ -1446,7 +1455,14 @@ def real_game_cfg(cfg: dict) -> dict | None:
     echofast2 against the untaxed AI, and fgself-200's --real-share 0.5 never played Echo Isles' own rules."""
     if not cfg.get("real_map", 1) or not cfg.get("eval_map") or cfg["eval_map"] == cfg.get("map"):
         return None
-    return {**eval_map_cfg(cfg), "real_launch": True}  # (its rows say the map: play_one)
+    out = {**eval_map_cfg(cfg), "real_launch": True}  # (its rows say the map: play_one)
+    # (--real-late-minutes, --real-late-from: the real game's own capture window and late starts' first minute; the run's
+    # --late-minutes 8,16 are the training map's late game, on the real map its middle)
+    if cfg.get("real_late_minutes"):
+        out["late_minutes"] = list(cfg["real_late_minutes"])
+    if cfg.get("real_late_from") is not None and cfg["real_late_from"] >= 0:
+        out["late_from"] = float(cfg["real_late_from"])
+    return out
 
 
 def agent_difficulty(cfg: dict) -> str:
@@ -1631,6 +1647,13 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
         real = bool(ai.get("real"))  # the real game (the yardstick, no curriculum)
         if real and real_cfg is not None:  # (on --eval-map's map, its costs and strategies, as the evaluation games:
             cfg = real_cfg  # until 2026-11-10 these launches played the run's map, echofast2, the AI untaxed alone)
+        # --real-agents X: X of the training launches between agents (self, past snapshots) play the real game too, every
+        # game of them from a late state of the real map (--real-late-from on: the late game where the base loses; the
+        # states captured there in games against the AI hold its two bases and tier 3, which either agent may play)
+        real_agents = (not evaluating and not heur and not versus and ai["kind"] == "agents" and real_cfg is not None
+                       and cfg.get("real_agents", 0.0) > 0 and rng.random() < cfg.get("real_agents", 0.0))  # (no draw at 0)
+        if real_agents:
+            cfg = real_cfg
         curr = ai["kind"] == "ai" and "by_race" in ai  # a curriculum game (League.knobs, by the learner's race)
         key = matchup(cfg["mirror"], races[side], races[1 - side])
         if curr:
@@ -1703,6 +1726,8 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                             opp["tax"], opp["tax_side"] = share, taxed
                         if spec.get("win_balance") and opp.get("kind") in ("self", "past"):  # (--win-balance: by who
                             opp["win_balance"] = spec["win_balance"]  # is expected to win, play_one)
+                    if real_agents:  # (--real-agents: a late start, play_one; none fits: a game from minute 0)
+                        opp["late_only"] = True
                     # on-policy distillation: the built-in AI advises the learner (never in the real game)
                     opp["advise"] = not real and rng.random() < cfg.get("opd_share", 0.0)
                     if evaluating and not versus and not heur and eval_key != "current":
@@ -1811,6 +1836,49 @@ EXPANSION_ITEMS = {"htow", "ogre", "unpl", "etol", "ugol"}
 RENDER_NICE = 10  # (the run's video renderer: frame-stepped, so a lower priority only slows it; at 0 it took ~2 of the
 # 32 threads from the niced games, 6% of the machine)
 TEACH_POINT = 0.5  # (--teach-point: the teacher's lessons' place in its loss, distill_loss)
+TEACH_FLOOR = None  # (--teach-floor P: (the floored order classes [O+1] on the learner's device, log P); main sets it)
+
+
+FLOOR_GROUPS = ("attack", "spells", "halls", "army", "upgrades")
+
+
+def floor_classes(vocab: dict, groups=("attack", "spells")) -> torch.Tensor:
+    """--teach-floor's order classes [O+1] (--teach-floor-orders): "attack" an attack on a unit, "spells" the spell
+    lesson's spells (teacher.SPELL_LESSONS, immolation's on and off) in any form the vocabulary has them, "halls" the
+    expansion lesson's halls (a town hall, great hall or tree of life built at a point; a haunted gold mine on a mine),
+    "army" the army lesson's units (teacher.ANTI_AIR, TIER_UNITS: their train orders), "upgrades" the upgrade lesson's
+    weapon and armor research (teacher.UPGRADES)."""
+    from .teacher import ANTI_AIR, ATTACK, HALL, SPELL_LESSONS, TIER_UNITS, TOGGLES, UPGRADES, _spell_tables
+    from .neutral import fourcc
+    bad = set(groups) - set(FLOOR_GROUPS)
+    if bad:
+        raise SystemExit(f"--teach-floor-orders: unknown {sorted(bad)} (of {FLOOR_GROUPS})")
+    oids = set()
+    if "spells" in groups:
+        _, info, ids = _spell_tables()
+        oids = {ids[info[c].order] for c in SPELL_LESSONS if c in info and info[c].order in ids}
+        oids |= {ids[n] for _, on, off in TOGGLES.values() for n in (on, off) if n in ids}
+    forms = {(ATTACK, fx.UNIT)} if "attack" in groups else set()
+    if "halls" in groups:
+        forms |= {(fourcc(h), fx.POINT) for r, h in HALL.items() if r != "undead"} | {(fourcc("ugol"), fx.UNIT)}
+    if "army" in groups:
+        forms |= {(fourcc(u), fx.IMMEDIATE) for t in (ANTI_AIR, TIER_UNITS) for us in t.values() for u in us}
+    if "upgrades" in groups:
+        forms |= {(fourcc(c), fx.IMMEDIATE) for pairs in UPGRADES.values() for pair in pairs for c in pair}
+    m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
+    for i, (oid, kind) in enumerate(vocab["orders"]):
+        m[i + 1] = (int(oid), int(kind)) in forms or int(oid) in oids
+    return m
+
+
+def teach_floored(lp_y, y):
+    """--teach-floor: a label's log-chance with the floored orders' (attacks on a unit, the spell lesson's spells) capped
+    at log P, so their labels push only while the unit's chance of the order is under P (fgself-218: an uncapped lesson
+    of a rare order spread it to every unit, 77-84% of the attacks in 20 minutes); the others' as they are."""
+    if TEACH_FLOOR is None:
+        return lp_y
+    fm, lf = TEACH_FLOOR
+    return torch.where(fm[y], lp_y.clamp(max=lf), lp_y)
 UNTAXED_PAST = 0.25  # (--win-balance: the share of games against past snapshots left untaxed, PFSP's)
 WORKER_IDS = {int.from_bytes(c.encode(), "big") for c in WORKER_TYPES.values()}
 _FOOD: dict[int, int] = {}
@@ -2423,7 +2491,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
     zs: dict[int, dict] = {}
     zm: dict[int, dict] = {}  # (--z-modes: each side's modes, modes.draw; --z-comp: its composition kinds too)
     # --scenarios: a share of the training games start in a situation the harness sets up (scenarios.py)
-    scenario = (random.choice(cfg["scenarios"]) if train and replay is None and cfg.get("scenarios")
+    scenario = ("late" if opp.get("late_only") and train and replay is None else  # (--real-agents' games)
+                random.choice(cfg["scenarios"]) if train and replay is None and cfg.get("scenarios")
                 and "(real)" not in str(opp.get("name")) and random.random() < cfg.get("scenario_share", 0.0) else None)
     # (not the untaxed real-game launches: they are the training's yardstick; audit 6)
     def draw_modes(race: str) -> dict:  # (--econ-masks: a workers mode asks no more than the cap lets one base have; it
@@ -2487,7 +2556,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
     even_out()
     # --z-modes: each side's modes measured each step (modes.Tracker: their violations, the strategy potential's)
     trackers = {s: zmodes.Tracker(m, s, (obs.players[1 - s].start_x, obs.players[1 - s].start_y), unit_food(),
-                                  WORKER_IDS, (obs.players[s].start_x, obs.players[s].start_y), races[s])
+                                  WORKER_IDS, (obs.players[s].start_x, obs.players[s].start_y), races[s],
+                                  float(cfg.get("z_mode_time", 1.0) or 1.0))
                 for s, m in zm.items() if m and obs.players.get(1 - s) is not None and obs.players.get(s) is not None}
     viol = {s: 0.0 for s in trackers}
     rows_next = None  # (the step's unit rows, made for the trackers: the next step's)
@@ -2573,7 +2643,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                             pace=cfg.get("lesson_time_scale") or teacher_pace(cfg["map"]),
                             hunt=int(cfg.get("hunt_lesson", 0) == 1 or (cfg.get("hunt_lesson", 0) == 2
                                      and opp.get("kind") in ("self", "past", "exploiter"))),
-                            spells=float(cfg.get("spell_lesson", 0.0) or 0.0))
+                            spells=float(cfg.get("spell_lesson", 0.0) or 0.0),
+                            attacks=float(cfg.get("attack_lesson", 0.0) or 0.0))
                  for s in trajs if keys[s] == "current"}
                 if cfg.get("teach") and replay is None else {})
     # --teach-heuristic: a target drawn from the hand-written player's games (strategy.from_demos names the strategy) is
@@ -2721,7 +2792,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                 # View.step's set of them; read only)
                 tc.busy, tc.levels = bots[s].view.busy, bots[s].view.levels  # (audit 16's lessons: idle buildings,
                 # research levels; read only)
-                if tc.spells > 0:  # (--spell-lesson: an order the policy could give now, in the vocabulary's form and
+                if tc.spells > 0 or tc.attacks > 0:  # (--spell-lesson, --attack-lesson: an order the policy could give now, in the vocabulary's form and
                     tc.order_ok = lambda oid, k, av=av, oix=oix: ((c := oix.get((oid, k))) is not None  # its mask)
                                                                   and (av is None or bool(av[c])))
                 c = tc.commands(rows, obs.players.get(s), obs.game_time, t, can, getattr(bots[s].view, "pickers", ()))
@@ -2935,6 +3006,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({"noop_repairs": bots[side].noop_repairs} if side in bots and getattr(bots[side], "noop_repairs", 0) else {}),
         **({"frame_cancels": bots[side].frame_cancels} if side in bots and getattr(bots[side], "frame_cancels", 0) else {}),
         **({"futile_orders": bots[side].futile_orders} if side in bots and getattr(bots[side], "futile_orders", 0) else {}),
+        # (--order-masks 2: the toggle classes the view's mask turned off, summed over the game's steps)
+        **({"toggles_masked": bots[side].view.toggles.masked}
+           if side in bots and getattr(getattr(bots[side], "view", None), "toggles", None) is not None else {}),
         **({k: getattr(bots[side], k) for k in ("militia_back", "militia_skipped", "stood_down_n") if getattr(bots[side], k, 0)}
            if side in bots else {}),
         **({"over_budget": bots[side].over_budget} if side in bots and getattr(bots[side], "over_budget", 0) else {}),
@@ -2957,6 +3031,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({"late_captured": captured["minute"]} if captured else {}),  # (--late-capture: this game's state at it)
         **({"spells": cast} if fx.SPELLS and side in bots and (cast := spells_cast(getattr(bots[side], "order_results", {})))
            else {}),  # (--spells: the learner's casts of each, sent to the game; audit 13 found no way to tell)
+        **({"attacks": at} if side in bots and (at := attack_counts(getattr(bots[side], "order_results", {}))) else {}),
+        # (the learner's attacks sent: on a unit, attack-moves; --attack-lesson's measure, proposals 13)
         **({"spell_casts": sc} if cfg.get("spell_lesson") and side in bots
            and (sc := lesson_casts(getattr(bots[side], "order_results", {}))) else {}),  # (--spell-lesson: the taught
         # spells' casts the learner sent, its own; "taught" counts the lessons, "spell <ability>")
@@ -3133,6 +3209,7 @@ def actor_main(wid: int, cfg: dict, out_q, stop, render_q, conns: list | None = 
     fx.set_fine(int(cfg.get("fine_points", 0) or 0))  # (--fine-points: the point indices)
     fx.set_macros_off(str(cfg.get("macros_off") or "").split(","))
     fx.set_econ_masks(cfg.get("econ_masks", 0))
+    fx.set_order_masks(cfg.get("order_masks", 0))  # (--order-masks: the view's toggles; the networks' own from load)
     fx.set_value_tax(cfg.get("value_tax", 0))  # (--value-tax: the rows' width)
     if cfg.get("remote"):  # (fullgame/remoteactor.py: the calls and the steps over TCP to the learner's gateway)
         from .remoteactor import NetInference
@@ -3769,19 +3846,19 @@ def distill_loss(net: FullGameNet, ev: dict, mb: dict, autocast, teach_scale: fl
     own = mb["own"] & mb["y_has"][:, None]
     y = mb["y_order"]
     lp = torch.log_softmax(ev["logits"].float(), -1)
-    lp_y = lp.gather(-1, y.unsqueeze(-1)).squeeze(-1)
+    lp_y = teach_floored(lp.gather(-1, y.unsqueeze(-1)).squeeze(-1), y)
     every = (own & (lp_y > -1e4)).float()  # (an order the unit can't get now: none of its business)
     if "y_only" in mb:  # (--z-build-labels: those steps label only the units the builder ordered, and each
         own = own & ((y > 0) | ~mb["y_only"][:, None])  # counts as one of all the step's own units: averaged over
     ok = (own & (lp_y > -1e4)).float()                   # the labelled ones alone, a rare label pulled the policy away)
     denom = every.sum().clamp(min=1)
     l_order = -(lp_y * ok).sum() / denom
-    ptr, xl, z = net.target_logits(ev["g"], ev["u"], mb["mask"], y, mb["ent"])  # (in the caller's autocast)
+    ptr, xl, z = net.target_logits(ev["g"], ev["u"], mb["mask"], y, mb["ent"], mb.get("type"))  # (the caller's autocast)
     y_x, y_y, y_f = point_parts(mb["y_x"], mb["y_y"])  # (--fine-points: the labels' bins, and their sub-cell)
     yl = net.y_logits(z, y_x)
     # (masked means, not boolean indexing: every index or any() was a wait for the GPU)
     share = ok.sum() / denom
-    l_ptr = _masked_ce(ptr, mb["y_ptr"], ok) * share
+    l_ptr = _masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], ok)) * share  # (--order-masks 1)
     l_pt = _masked_ce(xl, y_x, ok) + _masked_ce(yl, y_y, ok)
     if y_f is not None and fine_head(net):  # (the sub-cell given the labels' bins)
         l_pt = l_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, ok)
@@ -3803,9 +3880,11 @@ def distill_loss(net: FullGameNet, ev: dict, mb: dict, autocast, teach_scale: fl
             if y_f is not None and fine_head(net):
                 t_pt = t_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, tm)
         if norm == "units":
-            teach = (-(lp_y * tm).sum() + (_masked_ce(ptr, mb["y_ptr"], tm) + TEACH_POINT * t_pt) * tm.sum()) / denom
+            teach = (-(lp_y * tm).sum() + (_masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], tm))
+                     + TEACH_POINT * t_pt) * tm.sum()) / denom
         else:
-            teach = -(lp_y * tm).sum() / tm.sum().clamp(min=1) + _masked_ce(ptr, mb["y_ptr"], tm) + TEACH_POINT * t_pt
+            teach = (-(lp_y * tm).sum() / tm.sum().clamp(min=1)
+                     + _masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], tm)) + TEACH_POINT * t_pt)
         out = out + teach_scale * teach
     return out, acc, teach.detach()
 
@@ -4045,6 +4124,21 @@ def parts_pass(net: FullGameNet, chunks: list[list[dict]], args, device) -> dict
     return out
 
 
+ANCHOR2: list = []  # (--ref2: a second KL anchor's network, set by main; none without it)
+
+
+def second_anchor_kl(ev: dict, b: dict, own, n_units, seq, args):
+    """--ref2: the KL term towards the second anchor (--ref2-kl-mode), per unit summed over the units as the first
+    anchor's; None without one."""
+    if not ANCHOR2 or getattr(args, "ref2_kl", 0.0) <= 0:
+        return None
+    r2 = ANCHOR2[0]
+    with torch.no_grad():
+        ev2 = evaluate(r2, b["ent"], b["type"], b["cur"], b["mask"], b["glob"], b["n_own"], b["order"], b["tgt"], b["bx"],
+                       b["by"], b.get("avail"), seq=seq if r2.memory else None)
+    return (anchor_kl(ev, ev2, args.ref2_kl_mode) * own).sum() / n_units
+
+
 def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict], args, warmup: bool, device,
                chunks: list[list[dict]] | None = None, bc_iter=None, measure: bool = False, terms: bool = False) -> dict:
     """PPO epochs over the steps; for a network with memory over sequences cut from `chunks` (the
@@ -4067,6 +4161,8 @@ def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict]
         # pair only the learner allowed had the clone's logit at -1e9: a KL of 96 and a gradient norm
         # of 726 in one of fgself-11's first updates)
         ref.allowed.copy_(net.allowed)
+    for r2 in ANCHOR2:  # (--ref2: the second anchor too, as GraphedUpdate's batch does: the labels' new pairs had stayed
+        r2.allowed.copy_(net.allowed)  # -1e9 there in this path, the exploiters' and the noise meter's)
     stats: dict[str, list[torch.Tensor]] = {}  # (kept on the GPU until the end: a float() each was a wait for it)
     autocast = torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(device.type == "cuda" and args.bf16))
     net.train()
@@ -4122,6 +4218,10 @@ def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict]
                 # also while the value warms up: it shares the network's trunk, so training it alone
                 # moved the policy too (the KL to the clone doubled in the first five updates)
                 loss = loss + args.ref_kl * ref_kl
+            ref2_kl = second_anchor_kl(ev, mb, own, n_units, seq, args)
+            if ref2_kl is not None:
+                loss = loss + args.ref2_kl * ref2_kl
+                stats.setdefault("loss/ref2_kl", []).append(ref2_kl.detach())
             if getattr(args, "opsd_coef", 0.0) > 0 and "pent" in mb:  # (self-distillation, privileged information)
                 l_opsd = opsd_loss(net, ev, mb, seq)
                 loss = loss + args.opsd_coef * l_opsd
@@ -4147,6 +4247,8 @@ def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict]
                         named["policy"] = pg
                     if ref is not None and args.ref_kl > 0:
                         named["kl"] = args.ref_kl * ref_kl
+                    if ref2_kl is not None:
+                        named["kl2"] = args.ref2_kl * ref2_kl
                     if args.ent_coef or getattr(args, "opd_coef", 0.0) > 0 or (bc_iter is not None and args.bc_coef > 0):
                         named["other"] = loss - sum(named.values())
                     grads = {n: torch.autograd.grad(v, params, retain_graph=True, allow_unused=True) for n, v in named.items()}
@@ -4390,6 +4492,10 @@ class GraphedUpdate:
                 ref_kl = (anchor_kl(ev, ev_ref, getattr(args, "ref_kl_mode", "reverse")) * own).sum() / n_units
                 loss = loss + args.ref_kl * ref_kl
             out["loss/ref_kl"] = ref_kl
+            ref2_kl = second_anchor_kl(ev, s, own, n_units, seq, args)
+            if ref2_kl is not None:
+                loss = loss + args.ref2_kl * ref2_kl
+                out["loss/ref2_kl"] = ref2_kl
             if getattr(args, "opsd_coef", 0.0) > 0 and "pent" in s:  # (self-distillation, privileged information)
                 l_opsd = opsd_loss(net, ev, s, seq)
                 loss = loss + args.opsd_coef * l_opsd
@@ -4522,6 +4628,8 @@ class GraphedUpdate:
                 net.allowed[ty, yy] = True  # ("none" sets class 0: always allowed)
         if self.ref is not None:
             self.ref.allowed.copy_(net.allowed)
+        for r2 in ANCHOR2:
+            r2.allowed.copy_(net.allowed)
         return advs
 
     def _batches(self, chunks: list[list[dict]], bc_iter, epochs: int):
@@ -5147,6 +5255,14 @@ def main(argv: list[str] | None = None) -> int:
                     "training games give their state at a game minute drawn in --late-minutes, a line of the run's "
                     "late-states.jsonl (none from a decided game or a late start)")
     ap.add_argument("--late-minutes", default="8,16", help="--late-capture: the range of the game minute captured")
+    ap.add_argument("--real-agents", type=float, default=0.0, help="this share of the training launches between agents "
+                    "(self, past snapshots) play --eval-map's real game, every game from a late state of the real map "
+                    "(none that fits: from minute 0). The base loses past 18 minutes of the real game (102 of 118 losses "
+                    "against insane, fgself-201), and its late starts were all on the training map")
+    ap.add_argument("--real-late-minutes", default="", help="the real game's games (--real-share's, --real-agents'): the "
+                    "range of the game minute --late-capture takes their state at (empty: --late-minutes)")
+    ap.add_argument("--real-late-from", type=float, default=-1.0, help="late starts in the real game: only states "
+                    "captured at this minute or later (-1: --late-from)")
     ap.add_argument("--late-from", type=float, default=0.0, help="the late starts: only --late-states' states captured at "
                     "this game minute or later (0: all). The base loses past 18 minutes (102 of 118 losses against insane, "
                     "fgself-201), and --late-minutes 8,16 were set for echofast2, where those were late")
@@ -5192,6 +5308,18 @@ def main(argv: list[str] | None = None) -> int:
                     "immolation on in a fight, off after; an enemy hero in reach), labelled with chance X at most every "
                     "10 s a hero's spell (teacher.SPELL_LESSONS; the masks allow them, the policy gave them ~1e-4-1e-3 "
                     "of its probability there: 2026-11-11). 0: none")
+    ap.add_argument("--teach-floor", type=float, default=0.0, help="P: the labels of attacks on a unit and of the spell "
+                    "lesson's spells push only while the unit's chance of the order is under P (selfplay.teach_floored: "
+                    "a lesson makes a rare order possible, RL decides how much of it pays; fgself-218's uncapped attack "
+                    "lesson spread the order to every unit). 0: no floor")
+    ap.add_argument("--teach-floor-orders", default="attack,spells", help="the orders --teach-floor caps: attack (on a "
+                    "unit), spells (the spell lesson's), halls (the expansion lesson's halls and haunted mine), army (the army lesson's "
+                    "anti-air and tier units' train orders), upgrades (the upgrade lesson's weapon and armor research)")
+    ap.add_argument("--attack-lesson", type=float, default=0.0, help="X (with --teach): attacks on a unit where the "
+                    "engine's attack-move picks last (workers have its lowest priority; the policy attack-moves, ~1%% of "
+                    "its attacks on a unit): an enemy worker in reach of the side's army with no enemy army unit near it, "
+                    "or a hurt enemy hero (under 40%% of its hit points) in reach; the nearest 3 army units labelled to "
+                    "attack it, looked at every 5 s, given with chance X (teacher.ATTACK_*). 0: none")
     ap.add_argument("--militia-lesson", type=int, default=0, help="1 (with --teach): human's militia lesson: militia "
                     "and no enemy unit near them nor a hall, the hall ends the town bell (audit 16: militia idled, their "
                     "back to work refused, in 175 of 207 human games)")
@@ -5230,6 +5358,15 @@ def main(argv: list[str] | None = None) -> int:
                     "and entangled mines, Death Coil and Holy Light on targets they can't take, a burrowed crypt fiend's "
                     "or stone gargoyle's orders but its way back (by type), an item slot's use with no item there usable "
                     "without a target (and sent as the item's use: the slot's order is refused)")
+    ap.add_argument("--order-masks", type=int, default=0, help="orders the game refuses, masked (ordermasks.py; bug "
+                    "finder 10: fgself-225's refused orders). Bit 1: a unit-target spell's or ability's target only on "
+                    "the entities its AbilityData targs1 lets it take (its side, the caster itself, a building, air or "
+                    "ground, a hero, a machine, an ancient), and the order only while one in view does (in the "
+                    "network, from the entities' features: acting and the update alike). Bit 2: a toggle against its "
+                    "state (immolation, mana shield on while on, off while off: --obs-full's buff events; the "
+                    "robo-goblin's morph and its way back by form). Bit 4 (with --valid-mask): a skill learned only by "
+                    "a hero type that has it (an unknown type, a hexed hero, a summoned clockwerk goblin had learned "
+                    "any). 0: none, as before")
     ap.add_argument("--z-workers", type=int, default=0, help="with --z-build: the builder also orders (taught: labels) "
                     "the race's worker at an idle hall while the side has fewer than its target's workers (its start's "
                     "plus the strategy's trained ones, \"n\"; at most features.worker_cap for its mines), after the due "
@@ -5359,6 +5496,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--z-build-labels", type=int, default=0, help="with --z-build and --opd-coef > 0: the builder's "
                     "accepted orders label the agent's step for the distillation loss (only the units it ordered), so the "
                     "agent learns to make its target's buildings and heroes itself")
+    ap.add_argument("--z-mode-time", type=float, default=1.0, help="X: the z-modes' deadlines and spans times X (modes.py: "
+                    "scout by 120 s, expand 240-480 s, ... are echofast's; 2 on the real map, whose economy runs about "
+                    "half as fast: bug finder 9 found twice fgself-201's violations there)")
     ap.add_argument("--z-time-scale", type=float, default=1.0, help="the targets' times scaled (faster rules: e.g. 0.45 "
                     "on echofast, half costs and a third of the build times)")
     ap.add_argument("--eval-z", type=int, default=0, help="with --z-pool: the current policy also plays evaluation "
@@ -5502,6 +5642,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.0)
     ap.add_argument("--ref-kl", type=float, default=0.05, help="the KL term towards the initial (cloned) policy")
+    ap.add_argument("--ref2", type=Path, default=None, help="a second KL anchor beside --init (a checkpoint of the run's "
+                    "vocabulary: a clone of people's games, bc --like-run), with its own weight and direction")
+    ap.add_argument("--ref2-kl", type=float, default=0.0, help="--ref2's KL term's weight (0: none)")
+    ap.add_argument("--ref2-kl-mode", default="forward-acting", choices=["reverse", "forward", "forward-all", "forward-acting"],
+                    help="--ref2's term's direction and heads, as --ref-kl-mode")
     ap.add_argument("--ref-kl-mode", default="reverse", choices=["reverse", "forward", "forward-all", "forward-acting"],
                     help="that term's direction and heads (model.anchor_kl): reverse KL over the orders (as before), "
                          "forward KL over the orders (AlphaStar's direction: rare orders keep their weight), "
@@ -5687,6 +5832,16 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(str(e))
     if len(args.late_minutes.split(",")) != 2:
         ap.error("--late-minutes: two game minutes, the capture's range (8,16)")
+    if args.real_late_minutes and len(args.real_late_minutes.split(",")) != 2:
+        ap.error("--real-late-minutes: two game minutes, the capture's range in the real game (16,28)")
+    if args.real_agents > 0 and (not args.eval_map or args.eval_map == args.map or not args.late_states):
+        ap.error("--real-agents: an --eval-map other than --map (the real game) and --late-states")
+    if args.real_agents > 0:  # (its late starts' states of the real game that pass the minute now, said at the start)
+        rfrom = args.real_late_from if args.real_late_from >= 0 else args.late_from
+        got = late_game.count_from([x for x in args.late_states.split(",") if x], args.eval_map, rfrom)
+        print(f"--real-agents {args.real_agents:g}: {sum(got.values())} states of {args.eval_map} at minute {rfrom:g} or "
+              "later now (" + ", ".join(f"{Path(f).parent.name}/{Path(f).name} {n}" for f, n in got.items()) + "); the "
+              "games none fits play from minute 0", flush=True)
     if args.late_from > 0 and "late" in args.scenarios.split(","):  # (--late-from: the states that pass it now, said at
         # the start: a late start none fits plays a game from minute 0, silently; the captures so far were at 8-16)
         got = late_game.count_from([x for x in args.late_states.split(",") if x], args.map, args.late_from)
@@ -5728,6 +5883,7 @@ def main(argv: list[str] | None = None) -> int:
     fx.set_fine(args.fine_points)  # (--fine-points; a policy with a fine head sets it again below, with its size)
     fx.set_macros_off(args.macros_off.split(","))
     fx.set_econ_masks(args.econ_masks)
+    fx.set_order_masks(args.order_masks)  # (--order-masks: before any network is loaded, model.load sets their tables)
     fx.set_value_tax(args.value_tax)  # (--value-tax: model.load gives every network the taxes' inputs, zero at first)
     # the strategy block with the modes' part (--z-comp: it too, its kinds off), the target army's mix, the composition
     # kinds and the items bought, as asked: model.load grows older networks' (zero weights)
@@ -5807,6 +5963,22 @@ def main(argv: list[str] | None = None) -> int:
     if ref is not None:
         for p in ref.parameters():
             p.requires_grad_(False)
+    ANCHOR2.clear()
+    if args.ref2 is not None and args.ref2_kl > 0:  # (--ref2: the second anchor, in the run's vocabulary)
+        r2, ck2 = load(args.ref2, device, None if args.memory < 0 else bool(args.memory), vocab=vocab if fx.NEUTRAL else None)
+        if ck2.get("vocab", {}).get("orders") != vocab.get("orders"):
+            raise SystemExit(f"--ref2 {args.ref2}: its orders are not the run's (bc --like-run the run it anchors)")
+        r2.eval()
+        for p in r2.parameters():
+            p.requires_grad_(False)
+        ANCHOR2.append(r2)
+        print(f"--ref2 {args.ref2}: a second anchor, KL {args.ref2_kl_mode} x{args.ref2_kl}", flush=True)
+    global TEACH_FLOOR
+    TEACH_FLOOR = None
+    if args.teach_floor > 0:  # (--teach-floor: the classes floored, in the run's vocabulary)
+        TEACH_FLOOR = (floor_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g)).to(device),
+                       math.log(args.teach_floor))
+        print(f"--teach-floor {args.teach_floor}: {int(TEACH_FLOOR[0].sum())} order classes' labels capped", flush=True)
     if args.start_weights and not args.resume:  # a new run from another run's checkpoint (--init stays the anchor)
         start, _ = load(args.start_weights, device, None if args.memory < 0 else bool(args.memory), vocab=vocab if fx.NEUTRAL else None)
         if arch_key(start.config) != arch_key(net.config):  # a grown network (scripts/grow_model.py): its own
@@ -5833,6 +6005,7 @@ def main(argv: list[str] | None = None) -> int:
     fx.set_z(net.config.get("z", 0))  # the global vector's strategy block (scripts/grow_strategy.py), as the policy's
     G = fx.Encoder(vocab).G
     for what, n in [("the starting weights" if args.start_weights else "--init", net), ("the anchor (--init)", ref)] + \
+            [("the second anchor (--ref2)", r) for r in ANCHOR2] + \
             [(str(c), FullGameNet(**adapt_config(torch.load(c, map_location="cpu", weights_only=False)["config"])))
              for c in args.eval_checkpoints or []]:
         if n is not None and n.bins != fx.BINS:  # (their point targets must be this map's bins)
@@ -6099,10 +6272,12 @@ def main(argv: list[str] | None = None) -> int:
            "unit_credit": args.unit_credit, "unit_gamma": args.unit_gamma, "upgo": args.upgo,
            "hero_level_value": args.hero_level_value,
            "features": args.features, "eval_checkpoints": [str(c) for c in args.eval_checkpoints or []],
-           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
+           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
            "opsd_share": args.opsd_share, "opsd_coef": args.opsd_coef,
            "scenarios": [x for x in args.scenarios.split(",") if x], "scenario_share": args.scenario_share,
-           "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value,
+           "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value, "real_agents": args.real_agents,
+           "real_late_minutes": [float(x) for x in args.real_late_minutes.split(",")] if args.real_late_minutes else None,
+           "real_late_from": args.real_late_from,
            "late_states": [x for x in args.late_states.split(",") if x], "late_z": args.late_z,
            "eval_ai": [d for d in args.eval_ai.split(",") if d],
            "map_geometry": [fx.STARTS, fx.BIN_RANGE],
@@ -6117,7 +6292,7 @@ def main(argv: list[str] | None = None) -> int:
            "opd_share": args.opd_share, "opd_difficulty": args.opd_difficulty,
            "costs": order_costs(vocab, args.map).tolist() if args.avail_mask else None, "max_past": args.max_past,
            "eval_fallback": args.eval_fallback, "worker_cap": args.worker_cap, "pfsp_data": args.pfsp_data, "mana_value": args.mana_value, "z_dim": fx.ZDIM, "z_pool": str(args.z_pool) if args.z_pool else "", "z_share": args.z_share, "win_balance": args.win_balance,
-           "z_reward": args.z_reward, **({"z_shop": args.z_shop} if args.z_shop else {}), "z_mix": args.z_mix, "z_mix_reward": args.z_mix_reward, "reward_parts": args.reward_parts, "z_modes": args.z_modes, "z_mode_reward": args.z_mode_reward, "z_comp": args.z_comp, "z_forbid_mask": args.z_forbid_mask, "z_winners": args.z_winners, "z_src": args.z_src, "eval_z": args.eval_z,
+           "z_reward": args.z_reward, **({"z_shop": args.z_shop} if args.z_shop else {}), "z_mix": args.z_mix, "z_mix_reward": args.z_mix_reward, "reward_parts": args.reward_parts, "z_modes": args.z_modes, "z_mode_reward": args.z_mode_reward, "z_mode_time": args.z_mode_time, "z_comp": args.z_comp, "z_forbid_mask": args.z_forbid_mask, "z_winners": args.z_winners, "z_src": args.z_src, "eval_z": args.eval_z,
            "z_enforce": args.z_enforce, "z_time_scale": args.z_time_scale, "z_build": args.z_build, "z_build_labels": args.z_build_labels, "z_workers": args.z_workers,
            "grpo_share": args.grpo_share, "grpo_group": args.grpo_group, "grpo_coef": args.grpo_coef,
            "grpo_seeds": args.grpo_seeds, "grpo_branch": [float(x) for x in args.grpo_branch.split("-")],

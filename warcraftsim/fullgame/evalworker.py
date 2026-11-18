@@ -134,6 +134,7 @@ def run_config(run_dir: Path, host: str, games: int, start_update) -> tuple[dict
            "tech_mask": num("tech_mask", 0, int), "valid_mask": num("valid_mask", 0, int), "neutral": num("neutral", 0, int), "macros": num("macros", 0, int), "spells": num("spells", 0, int), "shop_items": num("shop_items", 0, int), "full_vocab": num("full_vocab", 0, int), "obs_full": num("obs_full", 0, int), "fine_points": num("fine_points", 0, int),
            "macros_off": "" if c.get("macros_off") in (None, "None") else str(c.get("macros_off")),
            "econ_masks": num("econ_masks", 0, int),
+           "order_masks": num("order_masks", 0, int),  # (--order-masks: the view's toggles; model.load the networks')
            "value_tax": num("value_tax", 0, int),  # (--value-tax: the rows' width; the taxes zeros in evaluation games)
            "eval_human": num("eval_human", 0, int),
            "privileged": num("opsd_share", 0.0) > 0 or num("opsd_coef", 0.0) > 0,  # (the networks' channels only)
@@ -145,6 +146,7 @@ def run_config(run_dir: Path, host: str, games: int, start_update) -> tuple[dict
            # worker's current+z games had the builder carry out the target until 2026-10-19)
            "z_build": num("z_build", 0, int), "z_workers": num("z_workers", 0, int),"z_modes": num("z_modes", 0.0), "z_mix": num("z_mix", 0, int), "z_shop": num("z_shop", 0, int),  # (--z-modes: drawn and measured)
            "z_comp": num("z_comp", 0.0), "z_forbid_mask": num("z_forbid_mask", 0, int),
+           "z_mode_time": num("z_mode_time", 1.0),  # (--z-mode-time: the modes' deadlines, the rows' z_modes report)
            "grpo_share": 0.0, "grpo_group": 4, "grpo_branch": [60.0, 480.0],  # (evaluation games never branch)
            "eval_map": "", "eval_costs": None,  # (its map is the evaluation games' already: --eval-map)
            "eval_vs": num("eval_vs", 0.0),  # (--eval-vs: the current policy against a listed checkpoint)
@@ -214,6 +216,7 @@ def worker_main(wid: int, cfg: dict, games: int, keys: dict, host: str, q, stop)
     fx.set_fine(int(cfg.get("fine_points", 0) or 0))  # (--fine-points: the point indices)
     fx.set_macros_off(str(cfg.get("macros_off") or "").split(","))
     fx.set_econ_masks(cfg.get("econ_masks", 0))
+    fx.set_order_masks(cfg.get("order_masks", 0))
     fx.set_value_tax(cfg.get("value_tax", 0))
     torch.set_num_threads(1)
     sys.setswitchinterval(0.001)  # (a game thread woken by its answer waits for the GIL: 5 ms by default)
@@ -321,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     fx.set_fine(int(cfg.get("fine_points", 0) or 0))  # (--fine-points: the point indices)
     fx.set_macros_off(str(cfg.get("macros_off") or "").split(","))
     fx.set_econ_masks(cfg.get("econ_masks", 0))
+    fx.set_order_masks(cfg.get("order_masks", 0))
     fx.set_value_tax(cfg.get("value_tax", 0))  # (before the networks: the run's checkpoints read the taxes)
     from ..data.duelmap import parse_duel_name
     if parse_duel_name(cfg["map"]) is None:  # (as selfplay.main: another map's frame; set_geometry exports it)
