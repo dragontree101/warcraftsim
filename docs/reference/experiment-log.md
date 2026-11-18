@@ -2274,6 +2274,50 @@ The averages +0.026 [-0.06, +0.11]; head to head 224's average 0.589 against the
 Stopped for the night at 13.3M (23:35, the user's word): head to head 0.50 against 221/52.9M (138 games) and 0.48 against 221's average (127); ~14 taught spells a game. With learns now answered honestly, the refused ones show: Carrion Swarm 191, Mirror Image 82, Mass Teleport 80 in ~4,950 games (learn orders the game refuses; their masks are next to look at).
 
 2026-11-17: `fgself-225` resumed (12:23). **`fgself-226`** (12:25, from `fgself-225`/13260849, code d825717): **the army lesson, capped**. Audit 16's `--army-lesson 1` (anti-air once enemy air was seen and too little of the army hits air; else a tier unit with a one-type army at tier 2) was merged and never run (fgself-157 showed lessons that fire often pull a run off what wins). Now under the cap that held for the spells: `--teach-floor 0.005 --teach-floor-orders spells,army` (new group: the 22 anti-air and tier units' train orders; a unit already trained often gets nothing from the lesson). The base wins ~2 of 49 games against 4+ air units. `fgself-225` goes on from 13260849 as the control; then a burst.
+Stopped at 27.1M (13:53): the army lesson fired rarely (anti-air 0.21, tier unit 0.02 a game); against 4+ air units it trained ~10.8 anti-air units a game (224: 11.0) and won 0.20 of 416 such games (224's window 0.15 of 1,016); head to head 0.50 against 221/52.9M (224 games) and 0.52 against 221's average (225); KL 0.12. The control (225 from 13260849) started 13:54.
+The control stopped at 40.4M (15:24, the same budget). **burst-226** (15:25-16:11): 226's average (32 checkpoints 17.1-27.1M), the control's (31, 30.6-40.4M) and both ends. 1,152 games:
+
+| policy | against insane (races weighed alike) | human | night elf | orc | undead | tier 2 / 3 | won past 18 min | vs 4+ air: games, won |
+|---|---|---|---|---|---|---|---|---|
+| `fgself-226`'s average (army lesson) | 0.822 ±0.063 | 0.80 | 0.80 | 0.80 | 0.88 | 49% / 9% | 33% of 33 | 11, 0.09 |
+| `fgself-225`'s average (the control) | 0.829 ±0.061 | 0.89 | 0.83 | 0.74 | 0.85 | 49% / 2% | 42% of 36 | 7, 0.00 |
+| `fgself-226`/27.1M | 0.583 ±0.080 | 0.49 | 0.76 | 0.43 | 0.65 | 58% / 4% | 15% of 54 | 22, 0.02 |
+| `fgself-225`/40.4M | 0.833 ±0.061 | 0.87 | 0.88 | 0.75 | 0.83 | 32% / 3% | 49% of 39 | 10, 0.10 |
+
+The averages -0.007; head to head 226's average 0.506 against the control's average (175 games), 0.488 against its end (168). **`fgself-226` not kept**: level, the lesson rare (0.23 a game), too few games against air to read, and its end fell to 0.58 (-25 against the control's end, past the usual swing). `fgself-225` goes on from its end (16:15).
+
+**`fgself-227`** (16:17, from `fgself-225`/40490670, code fcbcf6e): **the upgrade lesson, capped**: `--upgrade-lesson 1 --teach-floor-orders spells,upgrades` (new group: the 15 weapon and armor research orders). The base researches ~1 level a game to insane's ~3.7. `fgself-225` goes on from 40490670 as the control; then a burst.
+Stopped at 26.7M (17:42): research levels a game past 8 minutes 5.7 against 225's 3.8 (2.7 lessons a game); its training games against insane level (-0.003), past 18 minutes +0.06 (+0.16 at 12.9M); head to head 0.54 against 221/52.9M (240 games), 0.51 against 221's average (223); KL ~0.13. The control (225 from 40490670) started 17:42.
+The control stopped at 68.1M (19:12; its checkpoint at the same budget 67088139). **burst-227** (19:14-20:00): 227's average (32 checkpoints 16.8-26.7M), the control's (31, 57.2-67.1M) and both ends. 1,017 games:
+
+| policy | against insane (races weighed alike) | human | night elf | orc | undead | research levels a game (games past 8 min) | won past 18 min |
+|---|---|---|---|---|---|---|---|
+| `fgself-227`'s average (upgrade lesson) | 0.797 ±0.072 | 0.74 | 0.86 | 0.68 | 0.90 | 1.7 | 34% of 32 |
+| `fgself-225`'s average (the control) | 0.834 ±0.060 | 0.88 | 0.96 | 0.59 | 0.90 | 1.2 | 42% of 26 |
+| `fgself-227`/26.7M | 0.771 ±0.076 | 0.77 | 0.96 | 0.71 | 0.65 | 1.6 | 37% of 34 |
+| `fgself-225`/67.1M | 0.736 ±0.082 | 0.68 | 0.90 | 0.60 | 0.76 | 1.6 | 37% of 35 |
+
+The averages -0.038 [-0.13, +0.06]; head to head 227's average 0.482 against the control's average (190 games), 0.584 against its end (173). **`fgself-227` not kept**: its research rose in training (5.7 against 3.8 levels a game) but only a little in the evaluation games (1.7 against 1.2, no targets there), and no gain. The base goes on from 225's average (0.834; its end 0.736): **`fgself-229`** (20:05, code 8744cf8; `fgself-228`, the same fork, was stopped at once: the averaged checkpoint had no Adam state beside it, since only the newest few are kept, so it had started with a fresh one; 229 has 67745849's, the nearest kept).
+
+**`fgself-230`** (22:28, from `fgself-229`/45220864, code 94e1774): **late starts from lost positions** (the proposals' bolder changes, 4; no answer from the user yet on which, so the one that needs no code). The late starts' own half, `fgself-201`'s states drawn at random, becomes `runs/fullgame/late-states-lost-224-229.jsonl`: 2,912 states (minutes 8-16) of `fgself-224`, `-225` and `-229`'s games the learner went on to lose (1,416 against the real insane, its side two bases, tech and air as it had them); people's half unchanged (`--late-states runs/fullgame/late-states-human-129-z.jsonl:0.5,runs/fullgame/late-states-lost-224-229.jsonl:0.5`). `fgself-229` (45.2M: head to head 0.50 against 225's end and average, ~400 games each) goes on from 45220864 as the control; then a burst.
+Stopped at 27.6M (23:57): its late starts drew the lost file as meant (433 own lost / 398 people's by 23:13); its training games against insane +0.065* against 229's window before the fork (21:00-22:27; [+0.01, +0.12]; windows drift, so the burst decides), past 18 minutes +0.08 (n.s.); head to head 0.53 against 225/67.1M (214 games) and 0.52 against 225's average (231). The control (229 from 45220864) started 23:57.
+
+**`--order-masks N`** (an agent, 23:30-00:20; merged 9320d70, 00:28): orders the game refuses, masked, opt-in (0: every output as before bit for bit, checked on 25 outputs of 225's average under its run's flags). Bit 1: a unit-target spell's pointer only on entities its ability's `targs1` takes (side, building, air/ground, hero, machine, ancient, alive; the caster itself where refused; an order shared by abilities refused only where all refuse), and the order itself only while some entity in view takes it; inside the network (`model.pointer_ok`, `target_any`), so acting, the native loop (it replays `act()`'s graphs) and the update agree; teacher/OPD/bc pointer labels on a refused target dropped. Bit 2: immolation and mana shield on while on / off while off masked (their buffs from obs-full), the tinker's and robo-goblin's form toggles by form. Bit 4 (with `--valid-mask`): learns only for heroes (fgself-225's ~1,900 refused learns were almost all non-heroes' orders, not level gates). `scripts/order_masks_probe.py` in the real game: each masked case refused by the game, each kept case taken. Estimated from fgself-225's refusal contexts: bit 1 ~8.5 refused spells and abilities a game (recharge ~98k, unstable concoction ~29k, frost nova ~19k of 507k), bit 2 ~42.6k immolation toggles, bit 4 ~1,900 learns. Left out (not surely refused): burrowed or mining targets, defend's state, magic immunity, full-health heal targets (priest heal: 104k refusals, likely mana).
+
+Stopped for the night (00:47, the user's word) with the control at 59.4M of its 72.8M; it finishes at the next start, then burst-230, then a fork with `--order-masks 7`.
+
+2026-11-18: the control resumed (10:08) and stopped at 73.4M (10:54; its checkpoint at the same budget 72681799). **burst-230** (10:55-11:41): 230's average (31 checkpoints 17.8-27.6M), the control's (31, 62.8-72.7M) and both ends. 977 games:
+
+| policy | against insane (races weighed alike) | human | night elf | orc | undead | tier 2 / 3 | won past 18 min |
+|---|---|---|---|---|---|---|---|
+| `fgself-230`'s average (late starts from lost positions) | 0.821 ±0.072 | 0.79 | 0.90 | 0.65 | 0.93 | 75% / 20% | 38% of 24 |
+| `fgself-229`'s average (the control) | 0.862 ±0.054 | 0.88 | 1.00 | 0.64 | 0.93 | 63% / 10% | 36% of 25 |
+| `fgself-230`/27.6M | 0.768 ±0.081 | 0.72 | 0.84 | 0.60 | 0.91 | 62% / 13% | 29% of 28 |
+| `fgself-229`/72.7M | 0.810 ±0.071 | 0.97 | 0.78 | 0.52 | 0.98 | 50% / 5% | 26% of 21 |
+
+The averages -0.041 [-0.13, +0.05]; head to head 230's average 0.500 against the control's (235 games), 0.523 against its end (177). **`fgself-230` not kept**: more tech (tier 2 75% against 63%, tier 3 20% against 10%) but no gain; its training read's +0.065 against 229's earlier window was the windows' drift, as feared. The base: 229's average (0.862).
+
+**`fgself-231`** (11:46, from 229's average, Adam's state of 73010571 beside it, code 12612fa): **`--order-masks 7`**, the first run with the masks (and so their first time under the learner's and actors' CUDA graphs). The base goes on from the same average afterwards as its control.
 
 **Check A** (2026-11-04 13:22, `scripts/blend_check.py`, CPU, for item 5: an EMA anchor, `--ref-ema`): blends of the anchor `fgself-100` (grown to `fgself-182`'s vocabulary and inputs, as a run grows it) and `fgself-182`/50150172, the anchor's weights moved 0-100% of the way (the EMA's own step at that share; the two are 0.12 apart, relative L2). The KL per own unit is the run's term (forward-all, KL(parent || blend); the orders' alone in brackets) on 18,433 steps of these games. 12 games each against the untaxed insane AI on (2)EchoIsles, real rules, a person's income, every blend on the same 12 matchups:
 
