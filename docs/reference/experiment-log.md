@@ -2355,6 +2355,45 @@ The policy's own first hero followed the lesson (Far Seer 74-82% from 22-38%, Ar
 
 **`fgself-237`** (12:58, from `fgself-236`/27296274, code 28a4730): **race weights**, `--learner-races human:0.25,undead:0.25,orc:0.3,nightelf:0.2` (from 0.35/0.35/0.15/0.15, set at fgself-67 when orc was strong; audit 20: orc the weakest, the night elf AI the hardest). `fgself-236` goes on from 27296274 as the control; then a burst by race.
 Stopped at 26.1M (14:22): the race mix as set (orc 31% of the training games); its no-target training games against the real insane orc 0.84, human 0.86, undead 0.84, night elf 0.92 by 13:47; head to head 0.56 against 236's end (193 games) and 0.54 against 235's average (237). The control (236 from 27296274) started 14:22.
+The control stopped at 54.1M (15:52; its checkpoint at the same budget 53275744). **burst-237** (15:53-16:39): 237's end as the current policy (averages can break a race), against 236's end and both runs' averages, read by race. 940 games:
+
+| policy | against insane (races weighed alike) | human | night elf | orc | undead | orc: Far Seer | human: Archmage |
+|---|---|---|---|---|---|---|---|
+| `fgself-236`'s average (the control: first hero weighted) | **0.955** ±0.042 | 1.00 | 0.90 | 1.00 | 0.92 | 68% | 73% |
+| `fgself-237`'s average (race weights) | 0.904 ±0.063 | 0.89 | 0.91 | 0.89 | 0.92 | 78% | 86% |
+| `fgself-236`/53.3M | 0.894 ±0.061 | 0.83 | 0.94 | 0.96 | 0.84 | 75% | 62% |
+| `fgself-237`/26.1M | 0.858 ±0.078 | 0.85 | 0.88 | 0.93 | 0.77 | 82% | 71% |
+
+237 minus 236: ends -0.036, averages -0.052 (n.s.); head to head 237's end 0.576 against 236's end (177 games), 0.430 against 236's average (179). **`fgself-237` not kept**: the race weights add nothing once the first hero is weighted (orc already 0.93-1.00). **236's average reads 0.955 against insane (91 of 95), no race broken: the best measured policy of the project's real-game line**, from one burst; the base goes on from it as **`fgself-238`** (16:43, code 287a26f).
+
+**burst-confirm** (17:33-18:18): 236's average again, as the current policy against 236's end and 238's 14.3M, to confirm the 0.955 before it is treated as the level (`fgself-238` paused at 14279921 meanwhile). Built meanwhile: **`--worker-value W`** (`trace.worker_valued`, `tests/unit/test_worker_value.py`): the shaping's material counts each worker W times its cost, both sides' (audit 20's third proposal: long games were won where the AI's economy broke).
+
+**burst-confirm read** (1,060 games): 236's average **0.948** ±0.033 against insane (159 of 168: human 0.98, night elf 0.93, orc 1.00, undead 0.89); 236's end 0.842; 238/14.3M 0.896; head to head 236's average 0.634 against 236's end (287 games) and 0.613 against 238/14.3M (283). **Pooled with burst-237: 0.951 ±0.026, 250 of 263 games, every race 0.90-1.00.** The insane AI is beaten without a handicap at a person's income in the real game on Echo Isles (the goal the user set on 2026-10-15; next, people).
+
+**`fgself-239`** (18:24, from `fgself-238`/14279921, code 6ef06d0): **`--worker-value 3`**: the shaping counts each worker three times its cost, both sides'. `fgself-238` goes on from 14279921 as the control; then a burst.
+
+**The yardstick: the rating** (the user, 19:30: "maybe we should do more self play and climb the rating?"). Against insane the base is at ~0.95, near the ceiling. The dashboard's ratings (Bradley-Terry on the Elo scale, the insane AI at 1500) now keep one name per policy across bursts (v8: a weight average is a player, `fgself-236 avg swa-43-53`; a burst's current policy is the checkpoint its `burst.json` names, written for the past bursts from this log). The top: **`fgself-236 avg swa-43-53` 1,943 ±22** (884 games), then `fgself-237 avg` 1,882 ±58, `fgself-238/14279921` 1,862 ±25, `fgself-236/53275744` 1,831 ±22. Next: more self-play (`--ai-share 0.4`, `fgself-240`, from the same checkpoint as 239, so one control run serves both), judged by rating with insane as a floor.
+
+`fgself-239` stopped at 26.9M (19:52): head to head 0.38 against 236's average (239 games) and 0.45 against 238/14.3M (231), the AI's workers trained up (21.4 a game against 18.9: its economy hit harder); judged in the shared burst. **`fgself-240`** (19:54, from `fgself-238`/14279921, code 4a52805): **`--ai-share 0.4`** (from 0.8): more self-play. Then `fgself-238` from 14279921 as the control for both, and one burst of 239, 240, the control and 236's average, judged by rating.
+
+`fgself-240` stopped at 27.0M (21:19; the checkpoint at 239's budget: 26966747): its training games by count 15% against the AI, 42% against itself, 43% against the league (`--ai-share` counts launches); head to head 0.45 against 236's average (219 games) and 0.52 against 238/14.3M (166). The control (238 from 14279921) started 21:20. Built meanwhile: the plan toward superhuman play ([next experiments](../proposals/next-experiments.md)), the **handicap ladder** (`--eval-handicap 0.25,0.5 --eval-handicap-share`: evaluation matchups against insane with the policy gathering 25% or 50% less; rated as "insane AI vs -25%" / "-50%"; bursts play 40% of their AI matchups with it), and the videos' ruleset line.
+
+The control stopped at 41.1M (22:49; the checkpoint at the same budget 41109888). **burst-240** (22:50-23:36): 240's end as the current policy against 239's end, the control's end and 236's average; the handicap ladder's first use (40% of the AI matchups at -25% or -50% income). 923 games:
+
+| policy | rating | against insane, untaxed (races weighed alike) | agent at -25% income | at -50% | head to head of 240 against it |
+|---|---|---|---|---|---|
+| `fgself-236`'s average | **1,935 ±19** | 0.956 ±0.059 (57 games) | 0.44 (24) | 0.00 (24) | 0.424 (158) |
+| `fgself-238`/41.1M (the control) | 1,682 ±31 | 0.787 ±0.100 (69) | 0.23 (20) | 0.05 (20) | 0.525 (159) |
+| `fgself-240`/27.0M (`--ai-share 0.4`) | 1,679 ±29 | 0.632 ±0.122 (62) | 0.00 (16) | 0.00 (22) | |
+| `fgself-239`/26.9M (`--worker-value 3`) | 1,584 ±31 | 0.666 ±0.110 (64) | 0.36 (22) | 0.00 (24) | 0.668 (182) |
+
+**`fgself-239` not kept** (-98 rating against the control). **`fgself-240` not kept**: level with the control in rating and head to head (0.525), but 0.63 against insane, under the floor, and 0 of 16 at -25% income; more self-play alone trades the AI for itself. The handicap ladder works and has room: at -25% income the best policy wins 0.44, at -50% none wins (the fitted rungs: "insane AI vs -25%" 1,910 ±49, "vs -50%" ~2,490 ±145 from few games). 236's average read 0.956 untaxed a third time (pooled 0.952, 305 of 320).
+
+**The base does not hold its average's level when trained on**: 236's average 1,935; `fgself-238` from it 1,848 at 14.3M and 1,682 at 41.1M (0.896, then 0.787 against insane), about where single checkpoints sit (236's end 1,831). So ~100-250 rating points separate a weight average from the trajectory around it, more than any experiment since moved. Consequences: verdicts compare averages again (this burst compared ends, to fit four policies); and the policies the league and the evaluation use could be a running average of the weights (to build).
+
+**`fgself-241`** (23:42, from 236's average, code 3d006d1): **a league with history** (the plan's experiment 2): `--snapshot-every 400 --max-past 12 --pfsp-data 0.5`. `fgself-238`'s checkpoints at the same budget are its control (the same start; already run).
+
+Stopped for the night (2026-11-21 00:33, the user's word) with `fgself-241` at 15.5M of its ~27M (its league's snapshots 3.3M steps apart, as meant); it finishes at the next start, then burst-241.
 
 **Check A** (2026-11-04 13:22, `scripts/blend_check.py`, CPU, for item 5: an EMA anchor, `--ref-ema`): blends of the anchor `fgself-100` (grown to `fgself-182`'s vocabulary and inputs, as a run grows it) and `fgself-182`/50150172, the anchor's weights moved 0-100% of the way (the EMA's own step at that share; the two are 0.12 apart, relative L2). The KL per own unit is the run's term (forward-all, KL(parent || blend); the orders' alone in brackets) on 18,433 steps of these games. 12 games each against the untaxed insane AI on (2)EchoIsles, real rules, a person's income, every blend on the same 12 matchups:
 
