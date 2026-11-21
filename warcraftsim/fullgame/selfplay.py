@@ -68,7 +68,7 @@ from . import featnative
 from . import macros
 from . import techtree
 from .featnative import addr as _faddr, lib as _featlib, to_f16, to_f32_into as _to_f32_into
-from .trace import DEAD_FLAG, Production, material, research_material, research_values, trace_step, unit_values  # noqa: F401
+from .trace import DEAD_FLAG, Production, material, research_material, research_values, trace_step, unit_values, worker_valued  # noqa: F401
 from .play import unit_rows
 from .model import (FullGameNet, act, adapt_config, anchor_kl, arch_key, evaluate, fine_head, load, point_parts,
                     pointer_label_ok, trained)
@@ -1389,6 +1389,40 @@ def spells_cast(results: dict) -> dict:
     return out
 
 
+def rules_line(map_name: str, scenario: str | None = None, late_start: dict | None = None) -> str:
+    """A filmed game's ruleset and start in words (duelmap.rules_label; a scenario's or a late start's after it)."""
+    from ..data.duelmap import rules_label
+    out = rules_label(map_name)
+    if scenario == "late" and late_start:
+        out += f" · late start (minute {late_start.get('minute', 0):.0f})"
+    elif scenario:
+        out += f" · scenario {scenario}"
+    return out
+
+
+def handicap_levels(spec) -> list:
+    """--eval-handicap "0.25,0.5" -> [0.25, 0.5] (taxes on the policy's side in evaluation games against the AI)."""
+    return [float(x) for x in str(spec or "").split(",") if x.strip() and 0.0 < float(x) < 1.0]
+
+
+def eval_handicap(cfg: dict, rng) -> float:
+    """An evaluation matchup's handicap: with chance --eval-handicap-share one of --eval-handicap's levels, else 0."""
+    levels = cfg.get("eval_handicap") or []
+    if not levels or rng.random() >= cfg.get("eval_handicap_share", 0.0):
+        return 0.0
+    return float(rng.choice(levels))
+
+
+def hero_weights(spec) -> dict:
+    """--first-hero-weights "Ofar:4,Hamg:4" -> {"Ofar": 4.0, "Hamg": 4.0} (the teacher's first-hero draw; others 1)."""
+    out = {}
+    for part in str(spec or "").split(","):
+        if part.strip():
+            code, _, w = part.strip().partition(":")
+            out[code] = float(w or 1.0)
+    return out
+
+
 def attack_counts(results: dict) -> dict:
     """play.BCAgent.order_results -> the attacks sent: "unit" (on a unit), "point" (attack-moves); none sent: {}."""
     from .teacher import ATTACK
@@ -1607,6 +1641,7 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                 races[1 - side] = races[side]
         ai = _choose(rng, spec["launch"])  # {"kind": "agents"} or {"kind": "ai", "difficulty"[, "delay"]}
         versus = None  # (--eval-vs: an evaluation launch of the current policy against a listed checkpoint)
+        eval_tax = 0.0  # (--eval-handicap: this evaluation matchup's tax on the policy's side)
         # --heuristic-share / --eval-heuristic: the learner against the hand-written player (fullgame/heuristic.py),
         # its side in --heuristic-race; a training launch between agents, or an evaluation launch (eval_key "vs heuristic")
         heur = (not evaluating and ai["kind"] == "agents" and cfg.get("heuristic_share", 0.0) > 0
@@ -1639,8 +1674,9 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                     keys.insert(2, "current+zg")  # (--eval-guide: its target followed with guidance; the worker's only)
                 rng.shuffle(keys)
                 diff = rng.choice(cfg.get("eval_ai") or ["normal", "insane"])
-                paired = [(list(races), side, diff, key) for key in keys]
-            races, side, diff, eval_key = paired.pop(0)
+                htax = eval_handicap(cfg, rng)  # (--eval-handicap: the matchup's, for every policy in turn)
+                paired = [(list(races), side, diff, key, htax) for key in keys]
+            races, side, diff, eval_key, eval_tax = paired.pop(0)
             ai = {"kind": "ai", "difficulty": diff, "real": True}
         adv = agent_difficulty(cfg)  # (a person's income; with --opd-share the advisor's, protocol.ShadowAI)
         slots = [Agent(races[0], handicap=cfg["handicap"], difficulty=adv), Agent(races[1], handicap=cfg["handicap"], difficulty=adv)]
@@ -1732,6 +1768,11 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                     opp["advise"] = not real and rng.random() < cfg.get("opd_share", 0.0)
                     if evaluating and not versus and not heur and eval_key != "current":
                         opp["eval_key"] = eval_key
+                    if evaluating and eval_tax > 0 and ai["kind"] == "ai":  # (--eval-handicap: the policy gathers that
+                        # much less; a game of its own name and key, so the untaxed yardstick's readers leave it out)
+                        pct = int(round(100 * eval_tax))
+                        opp["name"] = opp["name"].replace(" (real)", f" (real, agent -{pct}%)")
+                        opp["tax"], opp["tax_side"], opp["eval_handicap"] = eval_tax, side, pct
                     if "shaping" in spec:  # (--shaping-anneal: the weight now, the game's for its whole length)
                         opp["shaping"] = spec["shaping"]
                     if curr:  # the curriculum's current knobs for this AI
@@ -2644,7 +2685,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                             hunt=int(cfg.get("hunt_lesson", 0) == 1 or (cfg.get("hunt_lesson", 0) == 2
                                      and opp.get("kind") in ("self", "past", "exploiter"))),
                             spells=float(cfg.get("spell_lesson", 0.0) or 0.0),
-                            attacks=float(cfg.get("attack_lesson", 0.0) or 0.0))
+                            attacks=float(cfg.get("attack_lesson", 0.0) or 0.0),
+                            hero_weights=hero_weights(cfg.get("first_hero_weights", "")))
                  for s in trajs if keys[s] == "current"}
                 if cfg.get("teach") and replay is None else {})
     # --teach-heuristic: a target drawn from the hand-written player's games (strategy.from_demos names the strategy) is
@@ -2676,7 +2718,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
     shared_noise = random.random() < cfg.get("shared_noise", 0.0) if replay is None else replay["shared_noise"]
     if rec is not None:
         rec["shared_noise"] = shared_noise
-    values, scale = cfg["values"], cfg["shaping_scale"]
+    values, scale = worker_valued(cfg["values"], cfg.get("worker_value", 1.0)), cfg["shaping_scale"]  # (--worker-value)
     shaping = opp.get("shaping", cfg["shaping"])  # (the potential goes back to 0 with the weight it was paid with)
     # (--research-value: a late start's research levels, set up with no event, count as its placed units do)
     placed_research = ({s: dict(late_start["sides"][s].get("research") or {}) for s in (0, 1)}
@@ -3054,7 +3096,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({"league_exploiter": opp["lx"], "opponent_kind": opp.get("vs_kind"),
             **({"exploiter_version": xv} if (xv := exploiter_version(keys.get(side))) is not None else {})}
            if opp.get("kind") == "lexploit" else {}),
-        **({} if train else {"eval": True, "eval_key": opp.get("eval_tag") or opp.get("eval_key") or "current"})}
+        **({} if train else {"eval": True, "eval_key": (opp.get("eval_tag") or opp.get("eval_key") or "current")
+                             + (f" @-{opp['eval_handicap']}%" if opp.get("eval_handicap") else ""),
+                             **({"handicap": opp["eval_handicap"]} if opp.get("eval_handicap") else {})})}
     if captured:  # (--late-capture: the state with how its game ended, the learner's line of late-states.jsonl)
         captured.update(winner=next((s for s in (0, 1) if outcome[s] > 0), None), end_minute=round(obs.game_time / 60.0, 2),
                         run=Path(cfg["run_dir"]).name, learner=side, opponent=opp["name"], time=round(time.time()))
@@ -3074,6 +3118,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                        # (the video's panel: the value without the shaping's potential, overlay.FullGameOverlay)
                        "shaping": {"weight": shaping, "scale": scale, "penalty": cfg.get("float_penalty", 0.0)},
                        "title": f"{Path(cfg['run_dir']).name} · policy v{infer.nets.version} · vs {who}",
+                       # (the ruleset the game was played by, and how it started: the panel's line under the title;
+                       # the user, 2026-11-20)
+                       "rules": rules_line(cfg["map"], scenario, late_start),
                        # (the game's tax: the side losing that share of what it gathers, the AI's curriculum or an
                        # agent's balance; < 0 a bonus. The panel shows it beside that side's economy)
                        **({"tax": {"player": int(taxed), "share": float(opp["tax"])}} if taxed is not None and opp.get("tax") else {}),
@@ -5315,6 +5362,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--teach-floor-orders", default="attack,spells", help="the orders --teach-floor caps: attack (on a "
                     "unit), spells (the spell lesson's), halls (the expansion lesson's halls and haunted mine), army (the army lesson's "
                     "anti-air and tier units' train orders), upgrades (the upgrade lesson's weapon and armor research)")
+    ap.add_argument("--eval-handicap", default="", help="the handicap ladder: taxes on the policy's side in evaluation "
+                    "games against the AI, e.g. 0.25,0.5 (it gathers that much less; a fixed yardstick with room above "
+                    "the untaxed insane AI's ~0.95). Their rows: eval_key '<key> @-25%%', opponent '... (real, agent -25%%)'")
+    ap.add_argument("--eval-handicap-share", type=float, default=0.0, help="the share of the evaluation matchups against "
+                    "the AI played with one of --eval-handicap's levels (every policy plays the matchup at that level)")
+    ap.add_argument("--worker-value", type=float, default=1.0, help="W: the shaping's material counts each worker W times "
+                    "its cost, both sides' (killing the enemy's workers pays more, losing one's own costs more; audit 20: "
+                    "long games were won where the AI's economy broke). 1: as before")
+    ap.add_argument("--first-hero-weights", default="", help="the teacher's first hero (a game without a target) drawn with "
+                    "these weights, e.g. Ofar:4,Hamg:4 (others 1; empty: a third each, as before). Audit 20: the first hero "
+                    "decided orc and human games (Far Seer 0.93 against 0.40-0.62, Archmage 0.95 against ~0.77)")
     ap.add_argument("--attack-lesson", type=float, default=0.0, help="X (with --teach): attacks on a unit where the "
                     "engine's attack-move picks last (workers have its lowest priority; the policy attack-moves, ~1%% of "
                     "its attacks on a unit): an enemy worker in reach of the side's army with no enemy army unit near it, "
@@ -6272,7 +6330,7 @@ def main(argv: list[str] | None = None) -> int:
            "unit_credit": args.unit_credit, "unit_gamma": args.unit_gamma, "upgo": args.upgo,
            "hero_level_value": args.hero_level_value,
            "features": args.features, "eval_checkpoints": [str(c) for c in args.eval_checkpoints or []],
-           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
+           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
            "opsd_share": args.opsd_share, "opsd_coef": args.opsd_coef,
            "scenarios": [x for x in args.scenarios.split(",") if x], "scenario_share": args.scenario_share,
            "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value, "real_agents": args.real_agents,
@@ -6280,6 +6338,7 @@ def main(argv: list[str] | None = None) -> int:
            "real_late_from": args.real_late_from,
            "late_states": [x for x in args.late_states.split(",") if x], "late_z": args.late_z,
            "eval_ai": [d for d in args.eval_ai.split(",") if d],
+           "eval_handicap": handicap_levels(args.eval_handicap), "eval_handicap_share": args.eval_handicap_share,
            "map_geometry": [fx.STARTS, fx.BIN_RANGE],
            "infer_entities": [int(x) for x in args.infer_entities.split(",")],
            "infer_past_entities": [int(x) for x in args.infer_past_entities.split(",")],
