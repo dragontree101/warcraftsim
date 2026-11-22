@@ -2397,6 +2397,40 @@ Stopped for the night (2026-11-21 00:33, the user's word) with `fgself-241` at 1
 
 2026-11-21: `fgself-241` resumed (10:46). **The shaping pays for chipping buildings and nothing for creeping** (the user: in the latest replay the death knight harasses buildings rather than creeping). The material is each unit's and building's cost times its hit points left, so a hit on a building pays at once; a creep is neither side's material, and `--hero-level-value` is 0, so creeping pays nothing until its gold is spent. In `fgself-238` and `-241`'s training games past 10 minutes against insane the learner killed 0.7-1.5 creeps a game, the AI 3.3-7.9 (undead: 1.1 against 7.9); audit 20 had the learner's hero at level 2.0 at 10 minutes in losses, 3.5 in wins. Built: `--hero-xp-value V` (a living hero's experience counts V a point in the material) and `--building-hp-value W` (0: a finished building counts whole while it stands; `trace.shaped_extras`, tests). Also `--unit-hp-value W` (the user: the agent leaves units alive at low hit points; 0: a unit counts whole until it dies, so the kill pays, not the damage). Next experiment after burst-241: `--hero-xp-value 0.5 --building-hp-value 0 --unit-hp-value 0` from 236's average (a camp's ~250 experience then reads as ~125 material, about a footman).
 
+`fgself-241` stopped at 27.4M (11:28). **burst-241** (11:29-12:15): 241's average (31 checkpoints 17.1-27.0M) against the control's (`fgself-238`'s 17.1-27.0M, the same start and budget), 241's end and 236's average; the handicap ladder on; evaluation games' replays saved for the first time (`--eval-replay-every`, the Replays page's new kind filter). 909 games (fewer against the untaxed AI than before: the handicap rungs and the replays take their share):
+
+| policy | rating | against insane, untaxed | agent at -25% income | at -50% |
+|---|---|---|---|---|
+| `fgself-241`'s average (a league with history) | 1,907 ±24 | 0.893 ±0.097 (57 games) | 0.65 (17) | 0.00 (8) |
+| `fgself-236`'s average | 1,904 ±14 | 0.898 ±0.116 (56) | 0.62 (16) | 0.00 (13) |
+| `fgself-238`'s average (the control) | 1,879 ±32 | 0.925 ±0.063 (59) | 0.33 (15) | 0.12 (8) |
+| `fgself-241`/27.0M | 1,846 ±31 | 0.867 ±0.076 (64) | 0.64 (14) | 0.00 (12) |
+
+Head to head 241's average 0.537 against the control's (188 games), 0.497 against 236's (171), 0.581 against its own end (211). **`fgself-241`: level, leaning up** (+28 rating, within the errors; better at -25% income from few games). Not adopted as proven; the league's history is set again with the exploiters, which need it. **A correction to burst-240's reading:** the base trained on from 236's average holds its level as an average (238's 17-27M average 1,879 against 1,904); what fell were its single checkpoints (1,682-1,848). Averages are the policies to compare and to keep. (The ratings changed today: ~8,400 head-to-head games against averages had not been counted; 236's average is 1,904 ±14 on ~2,970 games, not 1,935.) 25 evaluation replays were saved; the Replays page lists them.
+
+**`fgself-242`** (12:19, from 236's average, code 93ba0d7): **kills and creeping pay, damage does not**: `--hero-xp-value 0.5 --building-hp-value 0 --unit-hp-value 0`. Then **`fgself-243`**: 236's average as a fixed league member. One burst for both; 238's average is the control.
+
+`fgself-242` stopped at 27.0M (13:51): the value's loss stable (0.0009 against 0.0007); creeping not up (0.8-1.1 creeps a game, as the base); in its training games against insane past 10 minutes it lost more units (53 a game against 37) and won 0.64-0.70 (238: 0.80); head to head 0.32 against 236's average (216 games, 20% ties) and 0.39 against 238's (229). The burst decides. **`fgself-243`** (13:52, from 236's average, code 63793dc): 236's average as a fourth fixed league member.
+
+14:41, `fgself-243` at 14.5M: 236's average had **1.2% of the games** (65 in 50 minutes; the learner won 18): the fixed members take a quarter of the past snapshots' games (`--league-add-share 0.25`), split evenly between the four, and the agent games are ~39% of all. No test of training against the strongest. Built `--league-add-pfsp 1` (the fixed members split their share by PFSP, the ones that beat the learner more; floor 0.05; off: evenly, as before; f85715b) and restarted the run at 15.2M with it and `--league-add-share 0.6`: by the learner's record (0.32 against 236's average, 0.43 against `fgself-197`'s peak, 0.84-0.92 against the other two) about half the fixed share goes to 236's average, ~6% of all games. The run's 17-27M average lies wholly after the restart; its first 15M were, at that dose, the control's training.
+
+`fgself-243` stopped at 27.2M (15:27). After the restart 236's average had 3.3% of the games (156; the learner scored 0.49 against it, 0.32 before) and `fgself-197`'s peak 5.6% (0.49): PFSP moved the share as the learner's record against the average rose. **burst-243** (15:28-16:14): the 17-27M averages of `fgself-243` and `fgself-242` against the control's (`fgself-238`) and 236's average.
+
+**Shut down 15:50 on the user's word, burst-243 half done** (462 of ~1,000 games, 22 of 46 minutes; the worker stopped, its rows kept). The half's reading, no verdict yet:
+
+| policy | rating | against insane, untaxed | creeps a game |
+|---|---|---|---|
+| `fgself-236`'s average (the start) | 1,903 ±12 | 1.00 (29 games) | 1.6 |
+| `fgself-238`'s average (the control) | 1,850 ±18 | 0.85 (27) | 1.1 |
+| `fgself-243`'s average (236's average in the league) | 1,805 ±27 (303 games) | 0.86 (29) | 0.2 |
+| `fgself-242`'s average (kills and creeping pay) | 1,775 ±37 (150 games) | 0.91 (35) | 0.8 |
+
+Head to head 243's average 0.424 against the control's (79 games), 0.397 against 236's (78), 0.546 against 242's (87). Both lean down against the control. To finish: the evaluation worker on `burst-243` again for the missing ~25 minutes, then the verdicts.
+
+Merged today besides: the System tab's main machine (no tensor-core counter is readable without a driver option and root; labelled proxies), the ratings' handicap rungs drawn as the AI's.
+
+Next, two forks from 236's average back to back, then one burst (the user's asks of today): **A** the shaping that pays for kills and creeping (`--hero-xp-value 0.5 --building-hp-value 0 --unit-hp-value 0`); **B** 236's average as a fixed league member (`--league-add`: it is the strongest policy, 1,935, and no run trains against it; the fixed members are `fgself-130`, `-171` and `-197`'s peak, from October and early November).
+
 **Check A** (2026-11-04 13:22, `scripts/blend_check.py`, CPU, for item 5: an EMA anchor, `--ref-ema`): blends of the anchor `fgself-100` (grown to `fgself-182`'s vocabulary and inputs, as a run grows it) and `fgself-182`/50150172, the anchor's weights moved 0-100% of the way (the EMA's own step at that share; the two are 0.12 apart, relative L2). The KL per own unit is the run's term (forward-all, KL(parent || blend); the orders' alone in brackets) on 18,433 steps of these games. 12 games each against the untaxed insane AI on (2)EchoIsles, real rules, a person's income, every blend on the same 12 matchups:
 
 | Blend | KL to `fgself-100` | KL to `fgself-182` | Won | Minutes | Supply at 5 / 10 min | Workers | Army | Gold |
