@@ -68,7 +68,7 @@ from . import featnative
 from . import macros
 from . import techtree
 from .featnative import addr as _faddr, lib as _featlib, to_f16, to_f32_into as _to_f32_into
-from .trace import DEAD_FLAG, Production, material, research_material, research_values, trace_step, unit_values, worker_valued  # noqa: F401
+from .trace import DEAD_FLAG, Production, material, research_material, research_values, shaped_extras, trace_step, unit_values, worker_valued  # noqa: F401
 from .play import unit_rows
 from .model import (FullGameNet, act, adapt_config, anchor_kl, arch_key, evaluate, fine_head, load, point_parts,
                     pointer_label_ok, trained)
@@ -1389,6 +1389,16 @@ def spells_cast(results: dict) -> dict:
     return out
 
 
+def played_by(opp: dict, version) -> str:
+    """Who plays a filmed game's first side, for its title: the current policy, or an evaluation's listed checkpoint by
+    its name ("fgself-236 avg swa-43-53", "fgself-238/41109888")."""
+    key = str(opp.get("eval_key") or "")
+    if key and not key.startswith("current"):
+        from ..dashboard.ratings import checkpoint_name
+        return checkpoint_name(key) or Path(key).stem
+    return f"policy v{version}"
+
+
 def rules_line(map_name: str, scenario: str | None = None, late_start: dict | None = None) -> str:
     """A filmed game's ruleset and start in words (duelmap.rules_label; a scenario's or a late start's after it)."""
     from ..data.duelmap import rules_label
@@ -1603,6 +1613,12 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
     spec_path = Path(cfg["run_dir"]) / "league_spec.json"
     name = f"fgsp{cfg['slot']}_{wid}_{k}"
     evaluating = k >= cfg["games_per_actor"]  # an evaluation slot (--eval-games-per-actor)
+    # --eval-replay-every M: an evaluation game's replay and trace saved too (each actor's first evaluation slot in turn,
+    # together one every M minutes; not rendered: the Replays page lists them, kind "eval", to render on request; the
+    # user, 2026-11-21: every video was a training game)
+    if evaluating and k == cfg["games_per_actor"] and cfg.get("eval_replay_every", 0.0) > 0:
+        films, period = True, cfg["eval_replay_every"] * 60 * cfg["actors"]
+        next_video = time.time() + wid * cfg["eval_replay_every"] * 60
     if evaluating and cfg.get("eval_map"):  # (--eval-map: its games on another map, with its costs and strategies)
         cfg = eval_map_cfg(cfg)
     paired: list[tuple] = []  # an evaluation slot's next launches: one matchup for every policy in turn
@@ -1799,7 +1815,8 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                                               "n": cfg["grpo_group"], "done": []})
                     if film:
                         next_video = time.time() + period
-                        film_game(g, ep, cfg, wid, render_q)
+                        film_game(g, ep, cfg, wid, None if evaluating else render_q)  # (an evaluation game: saved, not
+                        # rendered)
                     if n + 1 < per_launch:
                         due = films and time.time() >= next_video and ai["kind"] != "lexploit"
                         fresh = due or g._ended  # (a filmed game ended its process: the restart relaunches)
@@ -2723,8 +2740,10 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
     # (--research-value: a late start's research levels, set up with no event, count as its placed units do)
     placed_research = ({s: dict(late_start["sides"][s].get("research") or {}) for s in (0, 1)}
                        if late_start is not None and cfg.get("research_value") else None)
-    mat = with_research(material(obs, values, cfg.get("hero_level_value", 0.0), cfg.get("worker_cap", 0),
-                                 cfg.get("mana_value", 0.0)), prod, cfg.get("research_value", 0.0), placed_research)
+    mat = with_research(shaped_extras(obs, values, material(obs, values, cfg.get("hero_level_value", 0.0),
+                                                              cfg.get("worker_cap", 0), cfg.get("mana_value", 0.0)),
+                                              cfg.get("hero_xp_value", 0.0), cfg.get("building_hp_value", 1.0),
+                                              cfg.get("unit_hp_value", 1.0)), prod, cfg.get("research_value", 0.0), placed_research)
     pot = shaped(obs, mat, cfg.get("float_penalty", 0.0))
     phi = {s: (pot[s] - pot[1 - s]) / scale for s in trajs}  # at the last recorded state
     ret = {s: 0.0 for s in trajs}
@@ -2953,8 +2972,10 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         for s, tk in trackers.items():  # (--z-modes: evaluation games too, their rows' report)
             p_ = obs.players.get(s)
             viol[s] = tk.step(rows_next, obs.events, p_.food_used if p_ is not None else 0, obs.game_time)
-        mat = with_research(material(obs, values, cfg.get("hero_level_value", 0.0), cfg.get("worker_cap", 0),
-                                     cfg.get("mana_value", 0.0)), prod, cfg.get("research_value", 0.0), placed_research)
+        mat = with_research(shaped_extras(obs, values, material(obs, values, cfg.get("hero_level_value", 0.0),
+                                                                  cfg.get("worker_cap", 0), cfg.get("mana_value", 0.0)),
+                                                  cfg.get("hero_xp_value", 0.0), cfg.get("building_hp_value", 1.0),
+                                              cfg.get("unit_hp_value", 1.0)), prod, cfg.get("research_value", 0.0), placed_research)
         pot = shaped(obs, mat, cfg.get("float_penalty", 0.0))
         if obs.game_over or t >= cfg["max_steps"]:
             break
@@ -3117,10 +3138,13 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         ep["trace"] = {"steps": trace, "gamma": cfg["gamma"], "shared_noise": shared_noise, "outcome": {str(s): v for s, v in outcome.items()},
                        # (the video's panel: the value without the shaping's potential, overlay.FullGameOverlay)
                        "shaping": {"weight": shaping, "scale": scale, "penalty": cfg.get("float_penalty", 0.0)},
-                       "title": f"{Path(cfg['run_dir']).name} · policy v{infer.nets.version} · vs {who}",
+                       "title": f"{Path(cfg['run_dir']).name} · {played_by(opp, infer.nets.version)} · vs {who}",
+                       # (a training game or an evaluation game, and whose: the Replays page's filter)
+                       "kind": "train" if train else "eval",
                        # (the ruleset the game was played by, and how it started: the panel's line under the title;
                        # the user, 2026-11-20)
-                       "rules": rules_line(cfg["map"], scenario, late_start),
+                       "rules": rules_line(cfg["map"], scenario, late_start)
+                       + (f" · agent at -{opp['eval_handicap']}% income" if opp.get("eval_handicap") else ""),
                        # (the game's tax: the side losing that share of what it gathers, the AI's curriculum or an
                        # agent's balance; < 0 a bonus. The panel shows it beside that side's economy)
                        **({"tax": {"player": int(taxed), "share": float(opp["tax"])}} if taxed is not None and opp.get("tax") else {}),
@@ -3142,6 +3166,7 @@ def film_game(g, ep: dict, cfg: dict, wid: int, render_q) -> None:
     run_dir = Path(cfg["run_dir"])
     stem = f"game-{int(ep['time'])}-a{wid}"
     try:
+        (run_dir / "replays").mkdir(parents=True, exist_ok=True)  # (an evaluation burst's folder has none yet)
         replay = g.save_replay(run_dir / "replays" / f"{stem}.w3g")
     except Exception as e:  # noqa: BLE001
         print(f"video: replay not saved: {e}", flush=True)
@@ -3164,7 +3189,8 @@ def film_game(g, ep: dict, cfg: dict, wid: int, render_q) -> None:
            "outcome": ep["outcome"], "return": ep["return"], **calib,
            "sub": f"{ep['game_time'] / 60:.1f} game minutes · material lead {ep['material_lead']:+.2f} · return {ep['return']:+.2f}",
            "opponent": ep["opponent"], "game_time": ep["game_time"]}
-    render_q.put((g.setup, str(replay), stem, trace, row, time.time()))
+    if render_q is not None:  # (None: saved for the Replays page only, --eval-replay-every)
+        render_q.put((g.setup, str(replay), stem, trace, row, time.time()))
 
 
 def render_main(cfg: dict, render_q, stop) -> None:
@@ -3595,8 +3621,13 @@ class League:
             fixed = [m for m in self.past if m.name.startswith("fixed:")]  # (--league-add: their share of the past's
             rest = [m for m in self.past if not m.name.startswith("fixed:")]  # games set, --league-add-share: by PFSP a
             f_share = getattr(self, "fixed_share", 0.25) if fixed and rest else 1.0 if fixed else 0.0  # fixed one won
-            agents += [{"name": m.name, "kind": "past", "path": m.path,  # 2 of 2 had 1.5% of the games: it beat us 58%)
-                        "p": self.shares["past"] * f_share / len(fixed)} for m in fixed]
+            if getattr(self, "fixed_pfsp", False) and fixed:  # (--league-add-pfsp: their share split by PFSP between
+                fw = [max(pfsp_weight(0.5 if (p := smoothed_rate(m)) is None else p, self.pfsp), 0.05) for m in fixed]
+                agents += [{"name": m.name, "kind": "past", "path": m.path,  # them: split evenly, the strongest of 4
+                            "p": self.shares["past"] * f_share * x / sum(fw)} for m, x in zip(fixed, fw)]  # had 1.2%
+            else:  # of fgself-243's games, the two it beats 84-92% as many)
+                agents += [{"name": m.name, "kind": "past", "path": m.path,  # 2 of 2 had 1.5% of the games: it beat us 58%)
+                            "p": self.shares["past"] * f_share / len(fixed)} for m in fixed]
             w = [max(pfsp_weight(0.5 if (p := smoothed_rate(m)) is None else p, self.pfsp), 0.05) for m in rest]
             # (2 of 2 won had weighed a snapshot 0 for good; audit 5. Unplayed: the smoothing's prior, a half: 1.0 had
             # weighed it 4 times an even one, and one game moved it ninefold; audit 11)
@@ -5367,6 +5398,18 @@ def main(argv: list[str] | None = None) -> int:
                     "the untaxed insane AI's ~0.95). Their rows: eval_key '<key> @-25%%', opponent '... (real, agent -25%%)'")
     ap.add_argument("--eval-handicap-share", type=float, default=0.0, help="the share of the evaluation matchups against "
                     "the AI played with one of --eval-handicap's levels (every policy plays the matchup at that level)")
+    ap.add_argument("--eval-replay-every", type=float, default=0.0, help="M: an evaluation game's replay and trace saved "
+                    "every M minutes (not rendered: the dashboard's Replays page lists them as kind 'eval', to render on "
+                    "request). 0: none, as before")
+    ap.add_argument("--hero-xp-value", type=float, default=0.0, help="V: the shaping's material counts each living hero's "
+                    "experience at V a point (creeping pays as it happens: a creep is neither side's material; the "
+                    "learner killed ~1 creep a game, the insane AI 3-8). 0: none")
+    ap.add_argument("--building-hp-value", type=float, default=1.0, help="W: a finished building's missing hit points "
+                    "count W of their share of its cost in the shaping's material (1: as before, damage pays at once; "
+                    "0: a building is worth its cost while it stands, so chipping one pays nothing until it falls)")
+    ap.add_argument("--unit-hp-value", type=float, default=1.0, help="W: as --building-hp-value for units and heroes (0: a "
+                    "unit is worth its cost until it dies: the kill pays, not the damage; the user, 2026-11-21: units left "
+                    "alive at low hit points)")
     ap.add_argument("--worker-value", type=float, default=1.0, help="W: the shaping's material counts each worker W times "
                     "its cost, both sides' (killing the enemy's workers pays more, losing one's own costs more; audit 20: "
                     "long games were won where the AI's economy broke). 1: as before")
@@ -5674,6 +5717,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-past", type=int, default=12)
     ap.add_argument("--league-add-share", type=float, default=0.25, help="--league-add's opponents' share of the games "
                     "against past snapshots, split evenly between them (the rest: the other snapshots by PFSP)")
+    ap.add_argument("--league-add-pfsp", type=int, default=0, help="1: --league-add's opponents split their share by PFSP "
+                    "(the ones that beat the learner more: --pfsp's weighting, floor 0.05); 0: evenly")
     ap.add_argument("--league-add", type=Path, nargs="*", default=[], help="checkpoints the league keeps as opponents "
                     "for good (\"fixed:<run>/<steps>\": drawn as past snapshots are, by PFSP; never replaced by newer ones)")
     ap.add_argument("--league-from", help="a new run starts with this run's league (a name under --runs, or its directory): "
@@ -6162,8 +6207,9 @@ def main(argv: list[str] | None = None) -> int:
                                                        **({"title": args.title} if args.title else {}),
                                                        "inputs": info["inputs"], "argv": info["launch"]["argv"],
                                                        "git": info["launch"]["git"], "code": info["launch"]["code"]}],
-                    first_launch=old.get("first_launch") or {k: old.get("launch", {}).get(k) for k in ("git", "code")})
-        # (each resume's code with it, and the first launch's kept: launch.git is the latest one's; audit 17)
+                    first_launch=old.get("first_launch") or {k: old.get("launch", {}).get(k) for k in ("git", "code", "argv")})
+        # (each resume's code with it, and the first launch's kept: launch.git is the latest one's; audit 17. Its
+        # command line too: the dashboard shows a restart's flags against the launch before, and the first's was lost)
 
     def save_info():
         try:  # notes written on the restarts since (by hand, in run.json) stay
@@ -6252,6 +6298,7 @@ def main(argv: list[str] | None = None) -> int:
         # bare checkpoint had restarted fgself-154 with a fresh one, silently; audit 13)
         league.add_snapshot(first, 0)  # the clone itself (a fork: its start), a past opponent
     league.fixed_share = args.league_add_share
+    league.fixed_pfsp = bool(args.league_add_pfsp)
     for path in args.league_add:  # --league-add: opponents of the league's for good (newer snapshots replace them not)
         name = "fixed:" + "/".join(Path(path).parts[-3::2])
         if any(m.name == name for m in league.past):
@@ -6330,7 +6377,7 @@ def main(argv: list[str] | None = None) -> int:
            "unit_credit": args.unit_credit, "unit_gamma": args.unit_gamma, "upgo": args.upgo,
            "hero_level_value": args.hero_level_value,
            "features": args.features, "eval_checkpoints": [str(c) for c in args.eval_checkpoints or []],
-           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
+           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "hero_xp_value": args.hero_xp_value, "eval_replay_every": args.eval_replay_every, "building_hp_value": args.building_hp_value, "unit_hp_value": args.unit_hp_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
            "opsd_share": args.opsd_share, "opsd_coef": args.opsd_coef,
            "scenarios": [x for x in args.scenarios.split(",") if x], "scenario_share": args.scenario_share,
            "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value, "real_agents": args.real_agents,
