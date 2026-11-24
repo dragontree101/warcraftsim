@@ -2470,6 +2470,90 @@ Built `--creep-lesson-cap K` (the lesson stops for the game once the side has ki
 
 **`fgself-246`** (14:00, from 236's average, code c31efd2): **the creep lesson capped**: `--creep-lesson 1 --creep-lesson-cap 4 --creep-lesson-until 480 --hero-xp-value 0.5` on the league's history. Control: 241's average.
 
+**`fgself-246`: collapsed too, stopped at 7.2M** (14:29): 0.05-0.13 against insane, head to head 0.12-0.16, 4.0-4.8 creeps a game, 14.5 creep lessons a game in its first 20 minutes (the cap holds a game's lessons back only once four creeps are dead).
+
+**The cause** (the user: "the army seems to keep moving to a creep camp that's already dead"): in `fgself-245`'s replay of 13:38 the army got 1,655 attack-moves to one camp's cell between minutes 2 and 18 (978 in two minutes) and hundreds to three other camps' cells. The lesson's loss has three parts: the order, the pointer and the place (`--teach-point 0.5`: the point's bins given the order). An attack-move is a common order, so its lesson pushes almost only the place, with no limit, and the place head is shared by every attack-move: within minutes every attack-move went to the lesson's cells, camp alive or not, and the army no longer went to the enemy.
+
+Built `--teach-floor-orders moves` (a59688a): the attack-move's lessons are floored with their place: a lesson pushes its order and its point only while the unit's chance of that order at that cell is under `--teach-floor` (0.005), as the spell lesson's floor on a spell. Off: as before.
+
+**`fgself-247`** (14:32, from 236's average, code a59688a): `fgself-246`'s flags with `--teach-floor-orders spells,moves`. Control: 241's average.
+
+**`fgself-247`: collapsed as well, stopped at 5.5M** (15:00): 0.18 against insane, head to head 0.16-0.18, but no creeping this time (0.8 creeps a game) and 24 creep lessons a game. The place was held back; the order was not: the lesson's rows also sit in the labels' loss (`--opd-coef`), which pushed the attack-move itself, floor or no floor. The army gave 1.4-3.3 attack-moves a step (`fgself-241`: 0.15-0.2; `fgself-245`: 0.7-2.3, so the order's push was part of all three collapses), re-ordering its units out of their fights (27 kills a game against 60, 64 units lost against 38).
+
+`--teach-floor-orders moves` changed (837a63f): an attack-move's lesson **teaches its place alone**, and only while that cell's chance given an attack-move is under `--teach-floor-place`; its order is never pushed, in neither loss. How often the army attack-moves is left to the policy.
+
+**`fgself-248`** (15:03, from 236's average, code 837a63f): `fgself-247`'s flags with `--teach-floor-place 0.03`. The last try of the creep lesson today. Control: 241's average.
+
+15:29, `fgself-248` at 5.7M: **healthy, and it creeps**: 3.0-3.4 creeps a game in its training games against insane (241: 0.8), 60 kills and 38-43 units lost a game (60 and 38), 0.73-0.80 won (0.81), `ref_kl` 0.16, head to head 0.42 against 236's average (46 games); 0.33-0.40 attack-moves a step, each camp's cell 2-3% of them; 21 lessons a game. It runs to its budget; the burst decides.
+
+**The disk filled** (15:50): the main machine's disk (457 GB) reached 100% and `fgself-248`'s learner died on a checkpoint write at 12.2M, unnoticed until the 16:15 check (the status checks had not read the disk). `runs/` held 280 GB: 190 GB of checkpoints, 49 GB of videos. `scripts/archive_runs.py --upto 230` moved 195.8 GB (12,938 files: the checkpoints nothing needs and the videos of the runs up to `fgself-230`) to the box's `~/run-archive` (362 GB there now), each checked by checksum before it went from here; the list is `runs/archived-20261123-1617.txt`. Staying: each run's last checkpoint, every checkpoint a later run or league names, the 60 top rated, all logs. 196 GB free. The run's files were whole; **`fgself-248` resumed at 16:42** from 12,167,008 with its Adam state (about 50 minutes lost). Every status check reads the disk from now on.
+
+`fgself-248` stopped at 27.2M (17:34). In its training games against insane the creeping faded and the wins slid: 15:03-15:28 3.1 creeps a game and 0.75 won; 15:28-15:50 1.3 and 0.78; 16:42-17:08 1.1 and 0.69; 17:08-17:33 1.5 and 0.58 (52 units lost a game; 241: 0.8 creeps, 0.81 won, 38 lost); 21 lessons a game throughout. Head to head 0.34-0.35 against 241's and 236's averages (270 games each). **burst-248** (17:35-18:21): its 17-27M average against 241's (the control), 244's and 236's.
+
+Built during the burst: `--exploiter-adam start` (bfd685c): the exploiter starts over with the Adam state its starting weights were saved with, set in place (kept as `exploiter.start.adam` for resumes). Next, two forks back to back with one burst: the ghoul fix alone (`--econ-masks 511`), then with the main exploiter repaired (`--exploiter-share 0.1 --exploiter-adam start --exploiter-reset 0.6`).
+
+**burst-248** (948 games):
+
+| policy | rating | against insane, untaxed | creeps a game | agent at -25% income |
+|---|---|---|---|---|
+| `fgself-236`'s average (the start) | 1,896 ±10 | 0.931 ±0.052 (62 games) | 0.7 | 0.35 (24) |
+| `fgself-241`'s average (the control) | 1,885 ±13 | 0.924 ±0.062 (71) | 0.9 | 0.45 (22) |
+| `fgself-244`'s average | 1,868 ±16 | 0.842 ±0.102 (53) | 1.1 | 0.32 (25) |
+| `fgself-248`'s average (the creep lesson's place + experience pays) | 1,802 ±18 | 0.769 ±0.102 (65; human 0.53 of 15) | 0.8 | 0.26 (21) |
+
+Head to head 248's average 0.397 against the control's (219 games), 0.378 against 236's (164), 0.418 against 244's (147).
+
+**`fgself-248`: not kept**, and the creep line rests. 83 rating points under the control, and in evaluation games it creeps no more than the base (0.8 creeps a game against 0.9): what the lesson held up early in training faded. Two runs with `--hero-xp-value 0.5` now stand 69 and 83 points under their controls (`fgself-242` with the kill-only shaping, `fgself-248` with the floored lesson): the experience reward is the part they share and the likely cost; neither it nor the floored lesson has run alone. What the line gave: lessons on a common order must not push the order (`--teach-floor-orders moves`), and the creep lesson without that floor destroys a policy in 20 minutes.
+
+**`fgself-249`** (18:25, from 236's average, code a4b5c4d): **the ghoul fix alone**: `--econ-masks 511` on the league's history. Control: 241's average. Then `fgself-250`: the same with the main exploiter repaired; one burst for both.
+
+`fgself-249` stopped at 27.7M (19:59). The fix holds in real games: its tree orders go out as harvest, and the starting ghoul got 0 and 5 moves in the first two minutes of its two undead replays (40-67 before, in target games). In training 0.87 against insane without a target (716 games; 241: 0.81), head to head 0.463 against 241's average (260 games) and 0.432 against 236's (206). Its 17-27M average is built.
+
+**`fgself-250`** (20:09, from 236's average, code d7a69d3): **the main exploiter, repaired**: `fgself-249`'s flags with `--exploiter-share 0.1 --exploiter-adam saved --exploiter-reset 0.6`. (A first launch at 20:00 failed on its command line: the flag's value was named "start", which the fork script reads as the fork's start weights; renamed.) One burst for both; controls: 249's average for the exploiter, 241's for the ghoul fix.
+
+20:55, `fgself-250` at 12.2M (~4,500 steps a second): **the exploiter works**. Six lives so far; each reached 0.60-0.65 against the learner within 28-65 updates and joined the league (`fgself-244`'s fell to 0.39-0.40 and never did). The main policy: 0.89 against insane without a target (317 games; 249: 0.87), head to head 0.562 against 236's average (104 games) and 0.516 against 241's (96): a raw policy above the averages, which none was before (0.35-0.45). The exploiter starts from 236's average, which already stands above the main's single checkpoints, so its early lives join almost as they are: the league gets the strongest policy and what it learns against the main in ~50 updates, a fifth of the main's games.
+
+`fgself-250` stopped at 27.0M (21:50): nine exploiter lives, each joined at 0.60-0.65 (the later ones after 89-187 updates: the main got harder to beat), eight exploiter members in the league (the main 40-67% against them); the main 0.85 against insane without a target (621 games), head to head 0.502 against 236's average (245) and 0.500 against 241's (222). **burst-250** (21:51-22:37): 250's and 249's 17-27M averages against 241's and 236's. (The burst plays every policy with the run's masks, `--econ-masks 511` here.)
+
+**Bug finder 11** (the user's ask; merged 8e98b07; `scripts/order_scan.py`, `order_probe.py`, `habit_probe.py`):
+
+1. **The creep lesson's cap and time limit never reached the games.** `--creep-lesson-cap` and `--creep-lesson-until` were parsed but not put into the actors' settings: every teacher had 0. `fgself-246`, `247` and `248` ran with the lesson uncapped, all game long (12, 24 and 21 lessons a game, up to 211 in one). My mistake: I took new flags to reach the games by themselves. So `fgself-246` was `fgself-245` again, and `fgself-248`'s verdict is of a lesson that pulled attack-moves to the camps for the whole game, with the experience reward; the lesson as meant (minutes 3.5-8, until four creeps are dead) has not run. Fixed, with a test that fails on any flag nothing reads.
+2. **An attack-move given again starts the unit's swing over.** In the engine alone, attack-moved every step a footman, an archer and a crypt fiend never hit (0 damage in 30 s against 370-590 when ordered once), a death knight dealt 30%, an archmage half. In games with a target the policy attack-moves heroes at one place every step for 50-300 s (110-155 repeats a side-game, at the natural's camp; the expansion lesson's camp label); in evaluation games ~1 a side-game. `--order-masks` bit 8: an attack-move or move for a unit already on that order, within 256 of its last point, is not sent. Its effect on strength is untested.
+3. **The old point bins' top edge lies outside the map** (y 5,992; Echo Isles ends at 4,864): 2-16% of every policy's attack-moves, moves and patrols go there (the unit walks to the map's edge and stands), and a third of the base's ziggurats, which the game refuses (undead's second most refused order, 13-17 a game). `--order-masks` bit 16: such a building is not sent. The units' orders there are a learned habit, left alone.
+4. `fgself-244`'s average cancels and re-trains undead's first hero (12 of 12 undead sides in its evaluation games, the hero 40-197 s late; no other checkpoint does). Cause not found.
+5. The harvesters moved off their work and sent back in target games (the ghoul's second habit; peasants and wisps too): it follows the bank's gold (under ~150 the move comes; at 500 it does not) and fades with time; no single target item causes it. The float penalty on lumber that cannot be spent is suspected, untested.
+6. Smaller: orders always refused (smart on a point, 10 a game), a cast cut off by the next order (rare in the base's play), `--teach-floor-place` ignored at `--teach-floor 0` (fixed), `selfplay_fork --set` reads "start" as the start weights only in flags that take paths (fixed).
+
+**burst-250** (1,018 games; every policy played with `--econ-masks 511`):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-250`'s average (the repaired exploiter) | 1,914 ±19 | 0.837 ±0.083 (83 games; undead 0.64 of 28) | 0.40 (24) |
+| `fgself-236`'s average (the start) | 1,890 ±9 | 0.897 ±0.074 (80) | 0.41 (22) |
+| `fgself-249`'s average (the ghoul fix) | 1,888 ±27 | 0.925 ±0.059 (78) | 0.48 (21) |
+| `fgself-241`'s average (the league's history) | 1,878 ±11 | 0.867 ±0.077 (71) | 0.47 (17) |
+
+Head to head 250's average **0.583 against 236's** (168 games), 0.560 against 241's (174), 0.537 against 249's (190); 31 ties in 532 head-to-head games (5.8%).
+
+- **`fgself-249` (the ghoul fix): kept.** Level with the recipe without it (1,888 ±27 against 1,878 ±11), 0.925 against insane. `--econ-masks 511` is in the base recipe.
+- **`fgself-250` (the main exploiter, repaired): kept provisionally.** The highest rating so far and the first policy to beat 236's average head to head beyond chance (0.583 of 168); against its control 249 it is +26 ±33 in rating and 0.537 head to head, inside the errors. Against insane it is lower (0.837; undead 18 of 28), under the 0.90 floor: with the exploiter a tenth of the launches leave the AI's games, and the policy shifts toward beating policies. A second run with it (`fgself-251`) is the check, and undead against insane is watched.
+
+**`fgself-251`** (22:41, from 236's average, code fa29191): 250's recipe with **`--order-masks 31`** (bug finder 11's fixes: a repeated attack-move or move is not sent; a building aimed outside the map is not sent). Control: 250's average. Then `fgself-252`: the same with the hunt lesson under the place floor (the user's tie).
+
+### 2026-11-24
+
+`fgself-251` stopped at 27.0M (00:23). The fixes at work: 113 repeated attack-moves or moves a game not sent in games with a target (9 without), about one building a game aimed outside the map. Nine exploiter lives: eight joined the league at 0.60-0.67 after 33-163 updates, one ran out its 300 updates at 0.39. In training 0.83 against insane without a target (534 games; undead 0.81 of 205, orc 0.75 of 57), head to head 0.449 against 250's average (276 games) and 0.456 against 236's (239); 9.8% of its games between agents tied. Its 17-27M average is built.
+
+**`fgself-252`** (00:26, from 236's average, code 11bc92b): **the hunt lesson under the place floor**: 251's flags with `--hunt-lesson 2 --teach-floor-orders spells,moves --teach-floor-place 0.25` (the user's tie: an army that never found the last buildings). Control: 251's average. One burst for both.
+
+**Shut down 00:46 on the user's word.** `fgself-252` stopped at 4.1M (checkpoint 4,127,253 with its Adam state; the exploiter's files saved). So far the hunt lesson fires (204 lessons in 519 games between agents), 41 of those games tied (7.9%), 0.91 against insane without a target (128 games). To go on: resume `fgself-252` to ~27M, then one burst for it and `fgself-251` (251's 17-27M average is built).
+
+**The undead's starting ghoul moves back and forth** (the user, from `fgself-245`'s videos): not the creep lesson. The policy orders it "move (point)" and "smart (tree)" on alternating steps, 40-67 moves in the first two minutes, in games against the built-in AI with a target strategy, since `fgself-236` (also in 238, 241, 244; none without a target in the few replays). Cause open: an agent probes it (one game on the CPU, with and without a target).
+
+**The ghoul's back and forth: found, a fix merged** (15:12; `scripts/ghoul_probe.py`, a live game with `fgself-236`'s average on the CPU). A harvester right-clicked onto a tree ("smart (tree)", the tree order the policy gives a free ghoul) reads as current order `smart` for its whole first trip (a ghoul, peasant or peon 12-15 s; a wisp for as long as it stays), not `harvest`. In that state the policy answers with "move (point)" (0.86-0.93 in a target game; the move hangs on the target's items part), the move frees the ghoul, and the free ghoul gets "smart (tree)" again (0.92-0.97): a two-step cycle, learned in `fgself-236` (before it right-clicks drew no moves). Reading `harvest` the same policy leaves it alone. Not the lumber lesson (no label given), not a mask (the same 15 orders allowed throughout). In 240 steps of a target game: 61-76 moves and 40-60 lumber. Without a target 0-8 moves and 120-160 lumber: evaluation games are mildly affected. Peasants and peons have no such habit; wisps a little.
+
+**Fix: `--econ-masks` bit 256** (511 with the others): a harvester's right-click on a tree is sent as the harvest order on the same tree, so it reads `harvest` at once. With it 23-27 moves and 100 lumber in the same games. Off: the commands unchanged. Not in a run yet: the next fork takes `--econ-masks 511`. What stays: in a target game's first ~80 s the policy also moves a ghoul away that reads `harvest` and sends it straight back (cause open; float penalty or the target's item times suspected, untested).
+
 Merged today besides: the System tab's main machine (no tensor-core counter is readable without a driver option and root; labelled proxies), the ratings' handicap rungs drawn as the AI's.
 
 Next, two forks from 236's average back to back, then one burst (the user's asks of today): **A** the shaping that pays for kills and creeping (`--hero-xp-value 0.5 --building-hp-value 0 --unit-hp-value 0`); **B** 236's average as a fixed league member (`--league-add`: it is the strongest policy, 1,935, and no run trains against it; the fixed members are `fgself-130`, `-171` and `-197`'s peak, from October and early November).

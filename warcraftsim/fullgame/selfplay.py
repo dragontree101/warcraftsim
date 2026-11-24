@@ -1895,9 +1895,10 @@ RENDER_NICE = 10  # (the run's video renderer: frame-stepped, so a lower priorit
 # 32 threads from the niced games, 6% of the machine)
 TEACH_POINT = 0.5  # (--teach-point: the teacher's lessons' place in its loss, distill_loss)
 TEACH_FLOOR = None  # (--teach-floor P: (the floored order classes [O+1] on the learner's device, log P); main sets it)
+TEACH_FLOOR_PLACE = None  # (--teach-floor-orders moves: (the attack-move's class [O+1], log P): floored with its place)
 
 
-FLOOR_GROUPS = ("attack", "spells", "halls", "army", "upgrades")
+FLOOR_GROUPS = ("attack", "spells", "halls", "army", "upgrades", "moves")
 
 
 def floor_classes(vocab: dict, groups=("attack", "spells")) -> torch.Tensor:
@@ -1926,6 +1927,23 @@ def floor_classes(vocab: dict, groups=("attack", "spells")) -> torch.Tensor:
     m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
     for i, (oid, kind) in enumerate(vocab["orders"]):
         m[i + 1] = (int(oid), int(kind)) in forms or int(oid) in oids
+    return m
+
+
+def floor_place_classes(vocab: dict, groups=()) -> torch.Tensor | None:
+    """--teach-floor-orders moves: the order classes [O+1] whose lessons teach their place alone, under a floor: the
+    attack-move (the creep lesson's, the expansion lesson's camp, the hunt lesson's). Such a lesson never pushes its
+    order, and pushes its point only while the point's chance given an attack-move is under --teach-floor-place
+    (distill_loss). An attack-move is a common order: a floor on the order holds nothing back; the place's loss pulled
+    every attack-move to the lesson's cells (fgself-245/246: the armies walked to the camps' spots all game, dead camps
+    too, 1,655 orders to one cell in a game), and the order's push alone made the army give 1.4-3.3 attack-moves a step
+    (fgself-247); each 0.05-0.18 against insane. None without the group."""
+    from .teacher import ATTACK
+    if "moves" not in groups:
+        return None
+    m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
+    for i, (oid, kind) in enumerate(vocab["orders"]):
+        m[i + 1] = (int(oid), int(kind)) == (ATTACK, fx.POINT)
     return m
 
 
@@ -3079,7 +3097,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({k: getattr(bots[side], k) for k in ("militia_back", "militia_skipped", "stood_down_n") if getattr(bots[side], k, 0)}
            if side in bots else {}),
         **({"over_budget": bots[side].over_budget} if side in bots and getattr(bots[side], "over_budget", 0) else {}),
-        **{k: getattr(bots[side], k) for k in ("full_queue", "upgrading_refused", "loaded_orders", "frame_orders")
+        **{k: getattr(bots[side], k) for k in ("full_queue", "upgrading_refused", "loaded_orders", "frame_orders",
+                                                 "repeat_orders", "edge_orders")  # (--order-masks bits 8, 16)
            if side in bots and getattr(bots[side], k, 0)},  # (the agent's orders not sent, by why; audit 11)
         **({"refused_ctx": bots[side].refused_ctx} if side in bots and getattr(bots[side], "refused_ctx", None) else {}),
         # the orders the game refused (the learner's side): their share, and the kinds refused most (audit 4: never measured)
@@ -3274,6 +3293,7 @@ def actor_main(wid: int, cfg: dict, out_q, stop, render_q, conns: list | None = 
     _pin(cfg, "games")
     fx.ACTIVE_F = cfg.get("features", fx.F)  # (a spawned process: the learner's setting, --features)
     fx.set_geometry(*cfg.get("map_geometry", (fx.STARTS, fx.BIN_RANGE)))  # (and the map's frame)
+    fx.set_bounds(cfg.get("map_bounds"))  # (--order-masks bit 16: the map's bounds; None without it)
     fx.set_z(cfg.get("z_dim", 0))  # (and the global vector's strategy block)
     fx.set_inputs(cfg.get("inputs", 1), bool(cfg.get("privileged")))  # (and the inputs: --inputs, the masks, --opsd-*)
     fx.set_masks(cfg.get("tech_mask", 0), cfg.get("valid_mask", 0))
@@ -3933,18 +3953,33 @@ def distill_loss(net: FullGameNet, ev: dict, mb: dict, autocast, teach_scale: fl
     if "y_only" in mb:  # (--z-build-labels: those steps label only the units the builder ordered, and each
         own = own & ((y > 0) | ~mb["y_only"][:, None])  # counts as one of all the step's own units: averaged over
     ok = (own & (lp_y > -1e4)).float()                   # the labelled ones alone, a rare label pulled the policy away)
+    y_x, y_y, y_f = point_parts(mb["y_x"], mb["y_y"])  # (--fine-points: the labels' bins, and their sub-cell)
+    # --teach-floor-orders moves: an attack-move's lesson teaches its place alone, and only while that place's chance
+    # given an attack-move is under the floor (`mv`: such a label; `ok_all`: with them). Its order is never pushed: an
+    # attack-move is a common order, a floor on it holds nothing back, and with the order pushed the army gave 1.4-3.3
+    # attack-moves a step (0.15 before; fgself-245..247, 0.05-0.18 against insane)
+    ok_all, mv = ok, None
+    if TEACH_FLOOR_PLACE is not None:
+        mv = (TEACH_FLOOR_PLACE[0][y] & (y_x >= 0)).float()
+        ok = ok * (1 - mv)
     denom = every.sum().clamp(min=1)
     l_order = -(lp_y * ok).sum() / denom
     ptr, xl, z = net.target_logits(ev["g"], ev["u"], mb["mask"], y, mb["ent"], mb.get("type"))  # (the caller's autocast)
-    y_x, y_y, y_f = point_parts(mb["y_x"], mb["y_y"])  # (--fine-points: the labels' bins, and their sub-cell)
     yl = net.y_logits(z, y_x)
     # (masked means, not boolean indexing: every index or any() was a wait for the GPU)
     share = ok.sum() / denom
     l_ptr = _masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], ok)) * share  # (--order-masks 1)
-    l_pt = _masked_ce(xl, y_x, ok) + _masked_ce(yl, y_y, ok)
+    ok_pt, push = ok, None
+    if mv is not None:  # (the attack-move's lessons whose place is under the floor: the place's loss alone)
+        with torch.no_grad():
+            pl = (torch.log_softmax(xl.float(), -1).gather(-1, y_x.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+                  + torch.log_softmax(yl.float(), -1).gather(-1, y_y.clamp(min=0).unsqueeze(-1)).squeeze(-1))
+            push = mv * (pl < TEACH_FLOOR_PLACE[1]).float()
+        ok_pt = ok + ok_all * push
+    l_pt = _masked_ce(xl, y_x, ok_pt) + _masked_ce(yl, y_y, ok_pt)
     if y_f is not None and fine_head(net):  # (the sub-cell given the labels' bins)
-        l_pt = l_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, ok)
-    l_pt = l_pt * share
+        l_pt = l_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, ok_pt)
+    l_pt = l_pt * (share if mv is None else ok_pt.sum() / denom)  # (the place's own rows' share)
     with torch.no_grad():
         issued = ok * (y > 0)
         acc = ((lp[..., 1:].argmax(-1) + 1 == y) * issued).sum() / issued.sum().clamp(min=1)
@@ -3952,16 +3987,23 @@ def distill_loss(net: FullGameNet, ev: dict, mb: dict, autocast, teach_scale: fl
     teach = torch.zeros((), device=out.device)
     if teach_scale and "y_teach" in mb:  # (the heuristic teacher's lessons: rare, their own weight, --teach-coef)
         tm = (mb["y_teach"] & mb["own"] & (lp_y > -1e4)).float()
+        tm_p = tm  # (the lessons whose place is taught: all, but of the attack-move's only those under the floor)
+        if mv is not None:
+            tm_p = tm * (1 - mv) + tm * push
+            tm = tm * (1 - mv)
         # (a lesson's place too, as the labels' l_pt: the hall at the natural, the camp's attack-move, the altar's spot,
         # the tree to chop. Without it a point lesson's order had --teach-coef and its place only --opd-coef's share
         # of l_pt, ~10-20x less: the policy learned "build a hall" and built it at home; bug finder 2026-11-10)
         # (--teach-point W: the place's weight; 0: as before 2026-11-10, the order and the pointer only)
         t_pt = torch.zeros((), device=out.device)
         if TEACH_POINT > 0:
-            t_pt = _masked_ce(xl, y_x, tm) + _masked_ce(yl, y_y, tm)
+            t_pt = _masked_ce(xl, y_x, tm_p) + _masked_ce(yl, y_y, tm_p)
             if y_f is not None and fine_head(net):
-                t_pt = t_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, tm)
-        if norm == "units":
+                t_pt = t_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, tm_p)
+        if norm == "units" and mv is not None:  # (the place's mean over its own lessons, `tm_p`)
+            teach = (-(lp_y * tm).sum() + _masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], tm)) * tm.sum()
+                     + TEACH_POINT * t_pt * tm_p.sum()) / denom
+        elif norm == "units":
             teach = (-(lp_y * tm).sum() + (_masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], tm))
                      + TEACH_POINT * t_pt) * tm.sum()) / denom
         else:
@@ -4978,6 +5020,28 @@ def run_start_state(run_dir: Path, net: FullGameNet, device) -> dict | None:
     return {k: v.detach().to(device=own[k].device, dtype=own[k].dtype).clone() for k, v in state.items()}
 
 
+def adam_snapshot(opt) -> list[dict]:
+    """An optimizer's state per parameter, in the parameters' order (copies): what adam_restore puts back."""
+    return [{k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in opt.state.get(q, {}).items()}
+            for g in opt.param_groups for q in g["params"]]
+
+
+def adam_restore(opt, snapshot: list[dict]) -> None:
+    """`opt`'s state set to `snapshot` (adam_snapshot of an optimizer over the same parameters) in place: the CUDA
+    graphs keep its tensors' addresses. --exploiter-adam saved: an exploiter starts over with the Adam state its
+    starting weights were saved with. With the state zeroed it fell from the start's level to 0.39-0.40 against the
+    learner in each of its three lives (fgself-244): the first steps of a fresh Adam on trained weights are the
+    damage forks without an .adam file showed."""
+    params = [q for g in opt.param_groups for q in g["params"]]
+    for q, saved in zip(params, snapshot):
+        st = opt.state[q]
+        for k, v in saved.items():
+            if isinstance(v, torch.Tensor) and isinstance(st.get(k), torch.Tensor):
+                st[k].copy_(v)
+            else:
+                st[k] = v.detach().clone() if isinstance(v, torch.Tensor) else v
+
+
 def save_exploiter_opt(xopt, run_dir: Path, version: int, since: int) -> None:
     """The exploiter's Adam state (exploiter.adam, with its weights' version and its updates since its restart): written
     with the run's checkpoints and at its stop; a resume takes it back when it is of exploiter.pt's life
@@ -5401,7 +5465,10 @@ def main(argv: list[str] | None = None) -> int:
                     "lesson spread the order to every unit). 0: no floor")
     ap.add_argument("--teach-floor-orders", default="attack,spells", help="the orders --teach-floor caps: attack (on a "
                     "unit), spells (the spell lesson's), halls (the expansion lesson's halls and haunted mine), army (the army lesson's "
-                    "anti-air and tier units' train orders), upgrades (the upgrade lesson's weapon and armor research)")
+                    "anti-air and tier units' train orders), upgrades (the upgrade lesson's weapon and armor research), moves (the "
+                    "attack-move's lessons, the creep lesson's: the place alone is taught, under --teach-floor-place; the order never)")
+    ap.add_argument("--teach-floor-place", type=float, default=0.0, help="--teach-floor-orders moves: the floor on an "
+                    "attack-move lesson's place, its point's chance given an attack-move (0: --teach-floor's)")
     ap.add_argument("--eval-handicap", default="", help="the handicap ladder: taxes on the policy's side in evaluation "
                     "games against the AI, e.g. 0.25,0.5 (it gathers that much less; a fixed yardstick with room above "
                     "the untaxed insane AI's ~0.95). Their rows: eval_key '<key> @-25%%', opponent '... (real, agent -25%%)'")
@@ -5467,7 +5534,11 @@ def main(argv: list[str] | None = None) -> int:
                     "Bit 64 (View.futile; audit 17): orders the game refuses: a harvest at full (or just refused) haunted "
                     "and entangled mines, Death Coil and Holy Light on targets they can't take, a burrowed crypt fiend's "
                     "or stone gargoyle's orders but its way back (by type), an item slot's use with no item there usable "
-                    "without a target (and sent as the item's use: the slot's order is refused)")
+                    "without a target (and sent as the item's use: the slot's order is refused). Bit 256 (features."
+                    "TREE_HARVEST): a peasant's, peon's, ghoul's or wisp's right-click on a tree sent as the harvest "
+                    "order: right-clicked, the game shows its current order as smart for its whole first trip, no "
+                    "harvester to the agent, and the policy moved it away and sent it back every step (undead's first "
+                    "ghoul in target games: scripts/ghoul_probe.py)")
     ap.add_argument("--order-masks", type=int, default=0, help="orders the game refuses, masked (ordermasks.py; bug "
                     "finder 10: fgself-225's refused orders). Bit 1: a unit-target spell's or ability's target only on "
                     "the entities its AbilityData targs1 lets it take (its side, the caster itself, a building, air or "
@@ -5476,7 +5547,12 @@ def main(argv: list[str] | None = None) -> int:
                     "state (immolation, mana shield on while on, off while off: --obs-full's buff events; the "
                     "robo-goblin's morph and its way back by form). Bit 4 (with --valid-mask): a skill learned only by "
                     "a hero type that has it (an unknown type, a hexed hero, a summoned clockwerk goblin had learned "
-                    "any). 0: none, as before")
+                    "any). Bit 8 (the agent's, not the network's): an attack-move or a move for a unit that reads that "
+                    "order already, to within 256 of the point its last one went to, is not sent (the game starts the "
+                    "unit's swing over at every new order: attack-moved every step a footman, an archer and a crypt "
+                    "fiend never hit, a death knight dealt 30%%; scripts/order_probe.py). Bit 16 (the agent's): a building aimed outside the "
+                    "map is not sent (the old point bins' top edge, 1,100 above Echo Isles: a third of the ziggurats, "
+                    "refused after taking their cost from the step's budget). 0: none, as before")
     ap.add_argument("--z-workers", type=int, default=0, help="with --z-build: the builder also orders (taught: labels) "
                     "the race's worker at an idle hall while the side has fewer than its target's workers (its start's "
                     "plus the strategy's trained ones, \"n\"; at most features.worker_cap for its mines), after the due "
@@ -5638,6 +5714,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exploiter-reset", type=float, default=0.7,
                     help="the exploiter's score against the learner (its last 50 games) at which its weights join the "
                          "league and it starts over from the run's starting weights")
+    ap.add_argument("--exploiter-adam", choices=("fresh", "saved"), default="fresh", help="the exploiter's Adam state when "
+                    "it starts over: fresh (zeroed), or saved: the one the run's starting weights were saved with (zeroed, "
+                    "it fell to 0.39-0.40 against the learner in every life of fgself-244)")
     ap.add_argument("--exploiter-timeout", type=int, default=300, help="updates after which it starts over anyway")
     ap.add_argument("--exploiter-publish", type=int, default=8,
                     help="the exploiter's updates between the versions new games play (and at a restart): a version a "
@@ -6006,6 +6085,9 @@ def main(argv: list[str] | None = None) -> int:
         from ..data.mapbuild import stock_map_path    # and point targets (features.set_geometry; the actors
         fx.set_geometry(*fx.map_geometry(stock_map_path(args.map)))  # inherit it through the environment)
         print(f"map frame: starts {fx.STARTS}, point bins over +-{fx.BIN_RANGE:g} ({fx.BINS})", flush=True)
+        if args.order_masks & fx.EDGE_ORDERS:  # (--order-masks bit 16: buildings aimed outside the map are not sent)
+            fx.set_bounds(fx.map_bounds(stock_map_path(args.map)))
+            print(f"map bounds: {fx.MAP_BOUNDS} (buildings aimed more than {fx.EDGE_MARGIN:g} outside: not sent)", flush=True)
     map_pool = None
     if args.map_pool:  # (--map-pool: checked here, drawn by each launch, game_loop)
         from . import mapframe
@@ -6091,6 +6173,16 @@ def main(argv: list[str] | None = None) -> int:
         TEACH_FLOOR = (floor_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g)).to(device),
                        math.log(args.teach_floor))
         print(f"--teach-floor {args.teach_floor}: {int(TEACH_FLOOR[0].sum())} order classes' labels capped", flush=True)
+    global TEACH_FLOOR_PLACE
+    TEACH_FLOOR_PLACE = None
+    if args.teach_floor > 0 or args.teach_floor_place > 0:  # (--teach-floor-orders moves: the attack-move's lessons
+        # floored with their place; with --teach-floor-place alone too: at --teach-floor 0 it had been ignored and the
+        # attack-move's lessons pushed without a limit, as before the flag; no run had that pair; bug finder 11)
+        pm = floor_place_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g))
+        if pm is not None:
+            place = args.teach_floor_place or args.teach_floor
+            TEACH_FLOOR_PLACE = (pm.to(device), math.log(place))
+            print(f"--teach-floor-orders moves: the attack-move's lessons teach their place alone, under {place}", flush=True)
     if args.start_weights and not args.resume:  # a new run from another run's checkpoint (--init stays the anchor)
         start, _ = load(args.start_weights, device, None if args.memory < 0 else bool(args.memory), vocab=vocab if fx.NEUTRAL else None)
         if arch_key(start.config) != arch_key(net.config):  # a grown network (scripts/grow_model.py): its own
@@ -6335,6 +6427,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.obs_fade > 0 and net.config.get("obsfull") and not obs_fade_on:
         print("--obs-fade: the start network already sees the new entity kinds (its bias ~0): no fade", flush=True)
     x_update = x_since = 0  # the exploiter's updates (its weights' version), and since its last restart
+    x_adam0 = None  # (--exploiter-adam saved: the Adam state its starting weights were saved with, adam_snapshot)
     if x_init is not None and resumed is not None:  # (the exploiters' restarts from the run's starting weights: on a
         got = run_start_state(run_dir, net, device)    # resume `net` held --init's when x_init was taken, and the
         if got is not None:                            # exploiter had started over from the anchor's, fgself-100's
@@ -6350,6 +6443,31 @@ def main(argv: list[str] | None = None) -> int:
             x_update, x_since = xck["version"], xck.get("since", 0)
             if load_exploiter_opt(xopt, run_dir, x_update, x_since, device, args.lr):
                 print(f"the exploiter's Adam state from exploiter.adam (version {x_update})", flush=True)
+        if args.exploiter_adam == "saved":  # (the start's Adam state: the exploiter's at each of its starts)
+            kept = run_dir / "exploiter.start.adam"  # (the start's, kept for the resumes: the checkpoints' .adam
+            tmp = torch.optim.Adam(xnet.parameters(), lr=args.lr, eps=1e-5, capturable=graphed, **adam_kw)  # files go)
+            got = False
+            if resumed is None:
+                src = args.start_weights
+                got = (src is not None and Path(src).with_suffix(".adam").exists()
+                       and load_optimizer(tmp, src, device, args.lr, xnet))
+                if got:
+                    torch.save(tmp.state_dict(), kept)
+            elif kept.exists():
+                flags = [(g.get("capturable", False), g.get("fused")) for g in tmp.param_groups]
+                tmp.load_state_dict(torch.load(kept, map_location=device, weights_only=False))
+                for g, (c, f) in zip(tmp.param_groups, flags):
+                    g["lr"], g["capturable"], g["fused"] = args.lr, c, f
+                got = True
+            if got:
+                x_adam0 = adam_snapshot(tmp)
+                if x_since == 0:  # (a new life: from them; one resumed went on with exploiter.adam above)
+                    xopt.load_state_dict(tmp.state_dict())
+                print("--exploiter-adam saved: the exploiter starts over with the Adam state of the run's starting "
+                      "weights", flush=True)
+            else:
+                print("--exploiter-adam saved: no Adam state with the run's starting weights: a fresh one", flush=True)
+            del tmp
         publish(xnet, x_update, run_dir, "exploiter.pt", since=x_since)  # (its "since" kept: a second resume reads it)
         league.exploiter_path = publish_exploiter(xnet, x_update, run_dir, vocab)
         league.exploiter_life = x_update - x_since
@@ -6386,7 +6504,7 @@ def main(argv: list[str] | None = None) -> int:
            "unit_credit": args.unit_credit, "unit_gamma": args.unit_gamma, "upgo": args.upgo,
            "hero_level_value": args.hero_level_value,
            "features": args.features, "eval_checkpoints": [str(c) for c in args.eval_checkpoints or []],
-           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "hero_xp_value": args.hero_xp_value, "eval_replay_every": args.eval_replay_every, "building_hp_value": args.building_hp_value, "unit_hp_value": args.unit_hp_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
+           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "creep_lesson_cap": args.creep_lesson_cap, "creep_lesson_until": args.creep_lesson_until, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "hero_xp_value": args.hero_xp_value, "eval_replay_every": args.eval_replay_every, "building_hp_value": args.building_hp_value, "unit_hp_value": args.unit_hp_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
            "opsd_share": args.opsd_share, "opsd_coef": args.opsd_coef,
            "scenarios": [x for x in args.scenarios.split(",") if x], "scenario_share": args.scenario_share,
            "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value, "real_agents": args.real_agents,
@@ -6395,7 +6513,7 @@ def main(argv: list[str] | None = None) -> int:
            "late_states": [x for x in args.late_states.split(",") if x], "late_z": args.late_z,
            "eval_ai": [d for d in args.eval_ai.split(",") if d],
            "eval_handicap": handicap_levels(args.eval_handicap), "eval_handicap_share": args.eval_handicap_share,
-           "map_geometry": [fx.STARTS, fx.BIN_RANGE],
+           "map_geometry": [fx.STARTS, fx.BIN_RANGE], "map_bounds": list(fx.MAP_BOUNDS) if fx.MAP_BOUNDS else None,
            "infer_entities": [int(x) for x in args.infer_entities.split(",")],
            "infer_past_entities": [int(x) for x in args.infer_past_entities.split(",")],
            "infer_rows": list(infer_rows(args.infer_rows, 64)), "infer_precision": args.infer_precision,
@@ -6559,7 +6677,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"exploiter restarts after {x_since} updates (its score against the learner: "
                   f"{'-' if score is None else f'{score:.2f}'})", flush=True)
             xnet.load_state_dict(x_init)  # (in place: the graphs keep their weights' addresses)
-            if x_updater is not None:  # (Adam's state zeroed in place, alike: a fresh optimizer)
+            if x_adam0 is not None:  # (--exploiter-adam saved: the start's Adam state, in place)
+                adam_restore(xopt, x_adam0)
+            elif x_updater is not None:  # (Adam's state zeroed in place, alike: a fresh optimizer)
                 for st in xopt.state.values():
                     for v in st.values():
                         if isinstance(v, torch.Tensor):
