@@ -2548,6 +2548,149 @@ Head to head 250's average **0.583 against 236's** (168 games), 0.560 against 24
 
 **Shut down 00:46 on the user's word.** `fgself-252` stopped at 4.1M (checkpoint 4,127,253 with its Adam state; the exploiter's files saved). So far the hunt lesson fires (204 lessons in 519 games between agents), 41 of those games tied (7.9%), 0.91 against insane without a target (128 games). To go on: resume `fgself-252` to ~27M, then one burst for it and `fgself-251` (251's 17-27M average is built).
 
+`fgself-252` resumed 10:58 and stopped at 27.0M (12:27). In training: 0.86 against insane without a target (601 games), `ref_kl` 0.126, 0.26-0.42 attack-moves a step: the lesson under the place floor leaves the play alone. **burst-252** (12:27-13:14): 252's and 251's 17-27M averages against 250's and 236's.
+
+**What the ties are** (`fgself-251` and `252`, 11,649 training games between agents, 1,059 ties, all at 40 minutes):
+- The hunt lesson fires in 8% of `fgself-252`'s games between agents (0.25-0.39 lessons a game), and only ~7% of its ties had one: most ties are not armies that cannot find the last buildings. Its ties were 8.4% (251: 9.8%, 250: 7.6%): no change beyond the runs' spread.
+- **Four ties in five have undead on a side** (861 of 1,059; undead is in half the games). By pair: orc against undead 31%, the undead mirror 25%, night elf against undead 20%, undead against orc 17% and night elf 16%; without undead 2-5% (the orc mirror 11%).
+- In games past 25 minutes the undead side has made 8 nerubian towers on average (every ziggurat upgraded), in ties and decided games alike, and 44% of those long undead games tie. In two thirds of all ties one side leads by more than 2,000 material and does not finish.
+- Reading, not yet shown: the common tie is a tower fortress nobody breaks (the shaping counts every unit lost against the towers), not a hidden base. To show it the rows need what each side has left at the end of a tie.
+
+Tied games' rows now carry what each side has left (`left`: its buildings by type, how many the other side sees, its army and workers; d6fd4f8).
+
+**burst-252** (989 games; every policy played with `--econ-masks 511 --order-masks 31`; a rating's ± here and above is one standard error, a share's ± a 95% interval):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-250`'s average | 1,887 ±14 (1,599 games) | 0.891 ±0.072 (80) | 0.47 (20) |
+| `fgself-236`'s average | 1,885 ±9 | 0.911 ±0.068 (74) | 0.56 (31) |
+| `fgself-252`'s average (the hunt lesson) | 1,882 ±18 | 0.855 ±0.089 (67) | 0.46 (37) |
+| `fgself-251`'s average (the order fixes) | 1,828 ±27 (274 games) | 0.841 ±0.079 (72; human 0.68 of 20) | 0.34 (32) |
+
+Head to head 252's average 0.576 against 250's (157 games), 0.547 against 251's (158), 0.472 against 236's (197). Its head-to-head ties: 44 of 512 (8.6%); **42 of the 246 games with undead on a side, 2 of the 266 without**.
+
+- **`fgself-252` (the hunt lesson): the lesson is not kept as a cure** (ties as before, in training and here), the run is level with 250's and 236's averages. The ties are undead's: the lesson's case is rare.
+- **`fgself-251` (the order fixes): open.** Its average stands 59 under 250's (two standard errors), while `fgself-252`, which has the same fixes, is level. The fixes stay in the recipe on 252's result; one run of the two was low.
+- **The level holds, it does not climb**: 250's average, rated on 1,599 games now, is 1,887, not 1,914: level with 236's (1,885), as 252's is. The recipe (history, exploiter) keeps a continuation at its start's level, which the plain one lost; no policy is above 236's average beyond the errors.
+
+**`fgself-253`** (13:18, code ac21108): **generation 2**: from `fgself-252`'s average, with its league and exactly its recipe. Does its own average beat its start? Controls: 252's and 236's averages.
+
+14:06, `fgself-253` at 12.4M: healthy; 0.83 against insane without a target (283 games), head to head 0.357 against its start (105 games) and 0.436 against 236's average (118); seven exploiter lives, each joined at 0.60-0.63 within 28-63 updates.
+
+**What is left at a tie** (the rows' new `left`, 246 ties in 2,565 games between agents): in 230 at least one side's buildings are out of the other's sight when the game ends (153 one side's, 77 both sides'); in only 16 do both sides look at the other's buildings. The armies left are small (a median of 4 units a side) and the side behind usually has none; the undead side still has ~7 towers. **A correction to the reading above: the common tie is not an army held off by towers.** It is a game both sides have spent themselves in (one mine each, dry by then), whose winner, with a handful of units, does not go and finish buildings it is not looking at. The hunt lesson asks for an army of six (`HUNT_ARMY`), which is why it fired in 8% of the games and changed nothing. The second base would let the winner still make an army; a hunt lesson from two units up is the cheap try.
+
+**A side far ahead that does not finish** (the user, from `fgself-253`'s replay of 13:56: an orc mirror between the policy and itself, won at minute 39.0 of 40): from minute 15 the leading side had 3-4 times the other's material. After minute 25 its units got an attack-move or a move every ~3.5 s, 1,604 of 2,189 consecutive orders flipping between the two; the commonest attack-move went to its **own** base (one unit 79 times), the moves elsewhere (the off-map cell among them), few attack-moves to the enemy's base. Not memory (the enemy's base is a fixed place and some units were sent there). The shaping pays nothing for holding a lead (it is `gamma * phi(s') - phi(s)`, the potential given back at the end), but step by step a siege loses hit points to the burrows now while the burrows are cheap and repaired and the win is thousands of steps away; and the late starts leave decided games out, so closing a won game is never practised.
+
+Built `--hunt-press S` (the hunt lesson from game second S with wider conditions: an army of 4, no enemy army unit seen for 45 s, enemy buildings in view or not; the whole army attack-moves to the nearest enemy building it knows, else a mine not seen lately, else the enemy's start; under the place floor as every attack-move lesson). Queued for the run after generation 2; after it: starts from decided positions (closing practice), a tie as a loss for the side ahead.
+
+**The second-base lessons** (an agent's build, merged 98693a3; `scripts/expand_probe.py`; no training run yet):
+
+- **The lesson's own recipe works in the game** (carried out by a scripted side with a level-1 hero, six first-tier units and seven workers from 360 s, all four races, both starts): the camp dead at 398-461 s with 0-1 units lost, the hall done at 526-635 s, five workers at the new mine, **600 -> 1,060-1,200 gold a minute**. About five minutes from the trigger to the second mine's income. Fixed on the way: the trigger checked every step (a unit lost at the camp and the hall was never taught), three builders labelled at once, the workers lesson emptying the main mine, workers counted that only stood near, a mine out of sight dropping the label.
+- **What blocks the policy is the bank, not the orders**: it never holds the hall's cost (the cost was banked in 0 of 720, 0 of 360, 0 of 720 and 65 of 720 due steps, by race). With the cost kept back (`--expand-lesson-reserve`) and the camp gone, human, orc and night elf built the hall **by themselves** at 425-516 s, with no lesson. Then one worker or none mined there: the staffing must be taught. Doing as taught, human had 870 gold a minute by minute 13 and rising.
+- **What stays in the way**: the camp (the policy's heroes are hurt or dead in 57-100% of the lesson's steps and never got within 1,000 of it: hall lessons will come mostly from `natural`-scenario games without a target, ~3% of the games); undead (10-20 lumber, the haunted mine needs 220); the timing (the new mine pays from minute 11-13 and many games are won before minute 10).
+- Flags: `--expand-lesson-from S` and `--expand-lesson-share P` (the lessons in games without a target from game second S, once a hero and six units stand and no enemy army is near the halls), `--expand-lesson-reserve N` (the hall's cost kept from the other paid orders while it is due, N steps a game, in evaluation games too: it is a rule of the agent's, as the target builder's reserve is), `--teach-floor-orders harvest` (a harvest lesson teaches which mine alone, under `--teach-floor-pointer`) and `workers`.
+- First run: the recipe with `--expand-lesson-from 360 --expand-lesson-share 1 --expand-lesson-reserve 360 --teach-floor-orders spells,moves,halls,harvest,workers`.
+
+`fgself-253` (generation 2) stopped at 27.0M (15:00); its 17-27M average is built. **burst-253** (15:01-15:47): its average against its start (252's average), 250's and 236's.
+
+**burst-253** (962 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-252`'s average (generation 1) | 1,895 ±14 | 0.944 ±0.063 (65 games) | 0.58 (18) |
+| `fgself-250`'s average | 1,891 ±13 | 0.936 ±0.063 (61) | 0.37 (19) |
+| `fgself-236`'s average | 1,887 ±8 | 0.891 ±0.085 (58) | 0.46 (24) |
+| `fgself-253`'s average (generation 2, from 252's) | 1,847 ±17 | 0.896 ±0.083 (58) | 0.38 (20) |
+
+Head to head 253's average 0.436 against its start (181 games), 0.431 against 250's, 0.437 against 236's.
+
+**Generations do not compound: `fgself-253` not kept.** Trained from 252's average on the same recipe and league, its own average stands 48 under its start (2 standard errors) and loses to it head to head. The recipe holds a level from a start it did not make (`fgself-250`, `252`: level with 236's, the plain continuation ~30-50 lower), and a second turn of it does not climb. The plateau at ~1,890 is the recipe's, not the start's. Bold idea 1 is closed; the jump has to come from what the policy can do (a second base, hero power), not from more of the same self-play.
+
+**`fgself-254`** (16:08, code 27e56d3): **the second base**: from 252's average with its league and recipe, plus `--expand-lesson-from 360 --expand-lesson-share 1 --expand-lesson-reserve 360 --teach-floor-orders spells,moves,halls,harvest,workers`. Control: 252's average.
+
+**Where the KL anchor pulls** (the user asked whether to change the anchor; `scripts/anchor_probe.py`, 16 self-play games of 252's average without a target, both networks on the same states, 596,116 unit-steps; the report in `docs/reference/data/anchor-probe-2026-11-24.txt`): about **73% of the term is on army units and heroes** (order 43%, their points 30%), 27% on workers and buildings; heroes are 3% of the unit-steps and 22% of the KL. In the biggest cells both networks agree on "no order" and differ in timing. It pulls toward more production (a worker trained: 13x the policy's chance on the same states) and toward heroes moved, mostly home. **Far ahead with nobody in view, the anchor points the army's attack-moves at the enemy's start, as the policy does (0.93 / 0.91 of them)**: it does not hold the army at home; only heroes' moves are pulled home, which also counters the policy sending 41-74% of hero points outside the map. Expanding: weakly opposed (no chance on a hall at another mine nor on the haunt), but the hall order is masked on 80-100% of steps because the bank never holds its cost. Creeping: neither network does it. **Verdict: leave the anchor.** If a run is spare, the one split the data points to is the KL on workers and buildings only. Not measured: target games, late and two-base starts, the pull's strength against PPO's.
+
+**`fgself-254` hung** (16:16-16:59): at update 50 the learner stopped inside a CUDA graph capture (the first graphed gradient-noise measurement, `GraphedUpdate._capture_grad`, waiting in `torch.cuda.synchronize`; the GPU at 100% and ~150 W for 40 minutes; the games then timed out on inference). The pattern of the cuBLAS graph hang seen on CUDA 13 (`native-linux-machine` notes). SIGTERM did not end it; killed and resumed at 17:02 from update 40 (328,562). Earlier runs passed the same measurement many times: rare. If it comes back: `CUBLAS_WORKSPACE_CONFIG=:0:0`, or the measurement's capture on its own stream as the inference's.
+
+16:57, the second base's first read (before the hang, ~50 games without a target): 6 camp lessons, 4 workers lessons, 1.3 worker lessons and 0.12 hall lessons a game; against the AI 3.7% expanded (252: 1.0%), against agents 0% (252: 3.1%); too few games to read.
+
+**`fgself-254`: the policy expands, and loses; stopped at 13.8M** (17:52). In its games without a target it took a second base in **35-39% of them** (`fgself-252`: 1-3%), 46-48% of those past 10 minutes: the lessons and the reserve teach the expansion. But against insane without a target it slid with every quarter hour since the resume, **0.66, 0.52, 0.47, 0.41** (252: 0.86), while the share that expanded rose 23% -> 60%; head to head 0.13-0.25 against 252's average in the last third. Against insane, the games it expanded in were won 0.37 (113 games, 27 minutes long), those it did not 0.68 (162): even these below 252's level. In the expanded games the hall came at **15.7 minutes** on average (the probe's recipe: ~9-10), it made 22 workers (252: 6), and it still gathered 14,200 gold to the AI's 24,600. The second base comes late, the money for it (the reserve, and workers for the new mine) is taken from the army in the minutes the insane AI attacks, and the income it buys arrives after the game is decided. Not kept. What to change before another try: the reserve only once the camp is dead and the hall can be built at once (not for three minutes ahead), the workers lesson only once the hall stands, and a time limit on the whole lesson (no hall lesson after minute ~11: a late expansion did not pay).
+
+**`fgself-255`** (17:53, code e10f222): **the press**: from 252's average with its league and recipe, plus `--hunt-press 720`. Control: 252's average.
+
+`fgself-255` stopped at 27.0M (19:35). In training the press fired 1.1-1.3 times a game between agents and a base was found after a lesson in ~23% of them; ties 5.6-7.2% in its first 45 minutes, then 8.4-10.1% (8.1% in all; 252: 8.4%); against insane without a target by quarter hour 0.83, 0.84, 0.77, 0.80, 0.69, 0.71 (252: 0.86). **burst-255** (19:35-20:21): its 17-27M average against 252's, 250's and 236's.
+
+Built during the burst: `--expand-lesson-until S` (2237735): no camp or hall lesson, and nothing kept for the hall, after game second S; a hall already taken still gets its workers. When `fgself-254`'s halls came: against agents, in games it won at a median of 7.1 minutes (a quarter by 4.0), in games it lost or tied at 9.5; against insane at 14-15 minutes either way (the AI's pressure keeps the base unsafe until then), when they did not pay. Next try of the second base: `--expand-lesson-until 660`.
+
+**burst-255** (908 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-252`'s average (the control) | 1,894 ±12 | 0.908 ±0.079 (56 games) | 0.53 (16) |
+| `fgself-250`'s average | 1,884 ±12 | 0.921 ±0.063 (62) | 0.61 (14) |
+| `fgself-236`'s average | 1,882 ±8 | 0.920 ±0.072 (55) | 0.50 (12) |
+| `fgself-255`'s average (the press) | 1,859 ±17 | 0.869 ±0.086 (61) | 0.56 (16) |
+
+Head to head 255's average 0.412 against 252's (193 games), 0.511 against 250's, 0.471 against 236's. **Its head-to-head games tied 13.9% (70 of 505; 21-22 minutes long), the earlier bursts' 9.3%**; 68 of the 70 ties had buildings out of the other side's sight at the end.
+
+**`fgself-255` (the press): not kept.** Ties up, not down; 35 under the control. A lesson that sends the army to the enemy's buildings does not finish games the policy cannot finish: the tied games end with a handful of units and the last buildings unseen, and a lesson drawn from what the side knows does not find them. The ties stay a symptom of the spent, one-mine games.
+
+**`fgself-256`** (20:26, code 756bf9d): **the second base, early or not at all**: `fgself-254`'s flags with `--expand-lesson-until 660`, from 252's average. Control: 252's average.
+
+**`fgself-256`: stopped at 12.1M** (21:13), as `fgself-254`. Against insane without a target by quarter hour **0.70, 0.50, 0.53** (252: 0.86); expanded in 15-35% of its games against the AI and 11-24% against agents; head to head 0.347 against 252's average (124 games). The time limit moved the agents' halls early (median 7.0 minutes, 74% before minute 11) but not the AI's (median 11.9, 34% before 11): the policy goes on to expand later by itself, and the score against insane drops from the first quarter hour on, before most halls. **The second-base line rests**: twice now its lessons cost ~0.2-0.4 against insane at once. What it showed: the policy can learn to expand in a few million steps; what it costs is not yet understood (the camp lessons pulling the army from home, or the reserve, both act from minute 6 in every game against the AI). A cleaner try would teach it only in games between agents and drop the reserve against the AI.
+
+**`fgself-257`** (21:14, code 6e1ca47): **the creep lesson as it was meant**: from 252's average, `--creep-lesson 1 --creep-lesson-cap 4 --creep-lesson-until 480 --teach-floor-orders spells,moves --teach-floor-place 0.03`, no experience reward. Control: 252's average.
+
+`fgself-257` stopped at 27.0M (22:55). In training: about 6 creep lessons a game (capped as meant); creeps a game past minute 10 without a target 1.7-2.1 by quarter hour (252: 1.56 on the same measure); against insane without a target 0.87, 0.73, 0.72, 0.78, 0.83, 0.89 (back at the start's level); head to head 0.321 against 252's average at 11.6M. **burst-257** (22:55-23:41).
+
+**burst-257** (996 games):
+
+| policy | rating | against insane, untaxed | creeps a game (insane games past 10 min) |
+|---|---|---|---|
+| `fgself-252`'s average (the control) | 1,893 ±11 | 0.963 ±0.040 (78 games) | 1.13 |
+| `fgself-236`'s average | 1,879 ±8 | 0.908 ±0.064 (73) | 1.05 |
+| `fgself-250`'s average | 1,879 ±11 | 0.840 ±0.080 (69) | 0.67 |
+| `fgself-257`'s average (the creep lesson as meant) | 1,860 ±17 | 0.799 ±0.084 (85; night elf 0.68, undead 0.75) | 0.96 |
+
+Head to head 257's average 0.515 against 252's (131 games).
+
+**`fgself-257` (the creep lesson as meant): not kept.** It does not creep more in evaluation (0.96 a game against the control's 1.13) and stands 33 under it, weaker against insane. With its cap the lesson does no damage it can show and teaches nothing that lasts. **The creep line closes**: uncapped it takes the army over, capped it fades.
+
+Built during the burst: `--ref-kl-units macro` (85c71c1): the anchor's KL over workers and buildings only.
+
+**`fgself-258`** (23:45, code 85c71c1): **the anchor on workers and buildings only**: from 252's average, `--ref-kl-units macro`. Control: 252's average.
+
+00:33, `fgself-258` at 11.8M: `ref_kl` ~0.05 (macro units only), production level with 252 (7.5 workers, 41 army units, 450 gold a minute past minute 10), head to head 0.507 against 252's average (140 games); against insane without a target 0.87, 0.71, 0.55, 0.83 (6 games) by quarter hour, the dip every fork of 252's average has shown.
+
+**Shut down 00:58 on the user's word.** `fgself-258` stopped at 18.8M (checkpoint 18,794,739 with its Adam state; the exploiter's files saved). To go on: resume it to ~27M, average 17-27M, then burst-258 (its average against 252's, 250's and 236's).
+
+### 2026-11-25
+
+`fgself-258` resumed 09:59 and stopped at 27.0M (10:31). **burst-258** (10:31-11:17): its 17-27M average against 252's, 250's and 236's.
+
+**The loss analysis** (the user: only bold changes that can lift the rating a lot; `docs/proposals/next-experiments.md`, "What the losses say"): the policy plays one strategy, a tier-1 rush with one hero and ~7 workers, in every game; it wins when the rush breaks the AI by minute ~8 and loses every long game out-developed (the AI with 2.7 heroes, tier 2.9, ~16 upgrades, twice the gold, a second base). In training the curriculum against the AI sat at its floor and the learner won 0.92 of those games without a target. Built: `--curriculum-below learner` (fe95255): below zero the curriculum taxes the learner's income, as the evaluation's rungs, to keep those games near 50%. Next after the burst.
+
+**burst-258** (976 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-252`'s average (the control) | 1,882 ±10 | 0.885 ±0.090 (66 games) | 0.38 (24) |
+| `fgself-250`'s average | 1,879 ±11 | 0.916 ±0.063 (58) | 0.48 (25) |
+| `fgself-236`'s average | 1,877 ±7 | 0.852 ±0.092 (60) | 0.37 (31) |
+| `fgself-258`'s average (the anchor on workers and buildings only) | 1,778 ±16 | 0.785 ±0.109 (61) | 0.21 (21) |
+
+Head to head 258's average 0.396 against 252's (225 games), 0.329 against 250's, 0.369 against 236's.
+
+**`fgself-258`: not kept, clearly worse** (-104). Freed from the anchor, the army's play got worse: the anchor holds the army up as well as the macro, timing and all. The anchor stays whole.
+
+**`fgself-259`** (11:21, code efc5a51): **an AI the rush does not beat**: from 252's average with its league and recipe, plus `--curriculum-below learner --curriculum-floor -0.6`. Control: 252's average.
+
+`fgself-259` in training: the mechanism works. The curriculum's levels went below zero in 14 of 16 matchups (to -0.24); the curriculum games were won 0.69 in its first quarter hour, then 0.60-0.65, at a mean learner tax of 5-10%; against the untaxed real AI without a target it kept 0.81-0.92 (the rush intact). Head to head 0.474 against 252's average (209 games), 0.518 against 236's (251). The development in long games did not change in training (2.1 heroes, tier 2.3).
+
+The larger network is next, before the burst (the user: "try a larger network just to see if there's an immediate improvement"): `runs/fullgame/grown/fgself-252-avg-10layers.pt`, 252's average grown from 5 to 10 transformer layers (the new ones start as the identity: the same play; 3.31M -> 5.54M weights; Adam's state carried). One burst afterwards for `fgself-259` and `fgself-260`.
+
+`fgself-259` stopped at 27.0M (13:02); its 17-27M average is built. **`fgself-260`** (13:03, code f6ccdcb): **the larger network**: the grown checkpoint, fgself-252's recipe and league. Control: 252's average.
+
 **The undead's starting ghoul moves back and forth** (the user, from `fgself-245`'s videos): not the creep lesson. The policy orders it "move (point)" and "smart (tree)" on alternating steps, 40-67 moves in the first two minutes, in games against the built-in AI with a target strategy, since `fgself-236` (also in 238, 241, 244; none without a target in the few replays). Cause open: an agent probes it (one game on the CPU, with and without a target).
 
 **The ghoul's back and forth: found, a fix merged** (15:12; `scripts/ghoul_probe.py`, a live game with `fgself-236`'s average on the CPU). A harvester right-clicked onto a tree ("smart (tree)", the tree order the policy gives a free ghoul) reads as current order `smart` for its whole first trip (a ghoul, peasant or peon 12-15 s; a wisp for as long as it stays), not `harvest`. In that state the policy answers with "move (point)" (0.86-0.93 in a target game; the move hangs on the target's items part), the move frees the ghoul, and the free ghoul gets "smart (tree)" again (0.92-0.97): a two-step cycle, learned in `fgself-236` (before it right-clicks drew no moves). Reading `harvest` the same policy leaves it alone. Not the lumber lesson (no label given), not a mask (the same 15 orders allowed throughout). In 240 steps of a target game: 61-76 moves and 40-60 lumber. Without a target 0-8 moves and 120-160 lumber: evaluation games are mildly affected. Peasants and peons have no such habit; wisps a little.
