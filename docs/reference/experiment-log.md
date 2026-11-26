@@ -2693,6 +2693,74 @@ The larger network is next, before the burst (the user: "try a larger network ju
 
 `fgself-260` ran at ~5,000 steps a second (the same as 5 layers; the GPU at 93% and 345 W), then **died at 13:25** (2.1M) on a GPU out-of-memory: the eager pass that measures the gradient noise's terms (every 250 updates) did not fit beside inference with the larger network. Unnoticed for 38 minutes (the 14:03 check). Its resume then failed too: a resumed run built its network from `--init` (5 layers) and the checkpoint has 10. Fixed (c3bf985: a resume takes the checkpoint's own shapes) and resumed at 14:06 with `--noise-terms 0` (the graphed noise measurement stays). In its first 2M: 0.97 and 0.88 against insane without a target by quarter hour, head to head 0.532 against 252's average (47 games).
 
+15:05, `fgself-260` at 14.3M: ~3,500 steps a second, GPU memory 21.9 of 23.5 GB, against insane without a target 0.80-0.90 by quarter hour, head to head 0.486 against 252's average (178 games; a 5-layer raw policy usually 0.35-0.47). **It died a second time at 15:45 (22.6M)**, again on GPU memory: the graphed noise measurement's capture of a new batch shape, and its eager fallback, did not fit. Resumed 15:55 with `--noise-scale 0` (no noise measurement). A 10-layer network beside the inference of five networks fills this GPU; a run on it should leave the measurement off.
+
+`fgself-260` stopped at 27.0M (16:25); its 17-27M average (32 checkpoints, 10 layers) is built. **burst-260** (16:26-17:12): 260's and 259's averages against 252's and 236's.
+
+**burst-260** (863 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income | long games against the AI (> 15 min): won |
+|---|---|---|---|---|
+| `fgself-260`'s average (10 layers) | 1,905 ±19 | 0.850 ±0.115 (67 games) | 0.25 (20) | 0.26 (43) |
+| `fgself-252`'s average (the control) | 1,881 ±9 | 0.857 ±0.097 (63) | 0.43 (23) | 0.30 (37) |
+| `fgself-236`'s average | 1,875 ±7 | 0.887 ±0.078 (70) | 0.55 (20) | 0.47 (38) |
+| `fgself-259`'s average (the learner taxed against the AI) | 1,856 ±29 (251 games) | 0.874 ±0.088 (66) | 0.50 (20) | 0.47 (36) |
+
+Head to head 260's average 0.512 against 252's (164 games), **0.618 against 236's** (131), 0.578 against 259's (153).
+
+- **`fgself-260` (the larger network): leaning up, not proven.** The highest rating of any policy, +24 ±21 over its start's average, but inside the errors; head to head level with its start, clearly ahead of 236's. Its long games are no better (1 hero, tier 1.6, won 0.26): the same rush, a little sharper. Speed ~3,500-5,000 steps a second (close to 5 layers); GPU memory near full (two crashes, both in the gradient-noise measurement; off for 10-layer runs). Continued to ~54M (17:17): does a larger network keep gaining with training?
+- `fgself-260` continued 17:17-19:34 to 53.9M (~3,300 steps a second, GPU 18.6-18.9 GB, the noise measurement off, no crash). In training against insane without a target 0.73-0.88 by quarter hour; its raw policy over the whole run 0.492 head to head against 252's average (622 games) and 0.497 against 236's (589). **burst-260b** (19:35-20:21): its 44-54M average against its 17-27M one, 252's and 236's.
+
+**burst-260b** (833 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-260`'s 17-27M average (10 layers) | 1,910 ±16 | 0.903 ±0.081 (58 games) | 0.50 (24) |
+| `fgself-252`'s average (5 layers) | 1,888 ±9 | 0.979 ±0.039 (57) | 0.53 (17) |
+| `fgself-260`'s 44-54M average | 1,888 ±18 | 0.901 ±0.075 (66) | 0.44 (18) |
+| `fgself-236`'s average | 1,876 ±7 | 0.921 ±0.066 (63) | 0.64 (14) |
+
+Head to head the 44-54M average 0.459 against its own 17-27M one (133 games), 0.449 against 252's (156), 0.580 against 236's (150).
+
+**The larger network does not keep gaining.** Its second half stands level with 252's and below its first half: the same as the 5-layer generations. The 17-27M average stays +22 ±18 over 252's (two bursts now: 1,905 and 1,910), leaning up and not proven; the play is the same. The 10-layer line rests.
+
+Built: league exploiters start each life with the starting weights' Adam state under `--exploiter-adam saved` (7ffa6ad; zeroed, they would have had the main exploiter's old damage).
+
+**`fgself-261`** (20:26, code 7ffa6ad): **league exploiters**: from 252's average with its league and recipe, plus `--league-exploiters 2` (each in 5% of the launches against an opponent drawn from the whole league by PFSP; joining at 0.7). Control: 252's average.
+
+`fgself-261` in training (20:26-22:40, ~3,500-3,800 steps a second, GPU memory 22.7-23.9 of 23.5 GB): both league exploiters trained and joined the league once each (their scores against the league 0.44 and 0.54, against the main policy 0.58 and 0.82); the main exploiter 0.37-0.69 against the main (11 restarts). The main policy against insane without a target 0.76-0.92 by quarter hour, head to head 0.446 against 252's average (270 games). Stopped at 27.0M (22:40); **burst-261** (22:41-23:27): its 17-27M average against 252's, 260's 17-27M and 236's.
+
+**burst-261** (964 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| `fgself-261`'s average (league exploiters) | 1,909 ±16 | 0.892 ±0.066 (90 games) | 0.67 (24) |
+| `fgself-260`'s 17-27M average (10 layers) | 1,899 ±14 | 0.866 ±0.070 (84) | 0.43 (21) |
+| `fgself-252`'s average (the control) | 1,889 ±8 | 0.915 ±0.073 (68) | 0.80 (20) |
+| `fgself-236`'s average | 1,876 ±7 | 0.918 ±0.068 (72) | 0.42 (24) |
+
+Head to head 261's average **0.565 against 252's** (162 games), 0.515 against 260's, 0.503 against 236's.
+
+**`fgself-261` (league exploiters): leaning up, not proven** (+20 ±18; head to head 0.565, ~1.7 standard errors). With `fgself-260`'s first half (+22 ±18 in two bursts) the two leaning gains of the day. Its play in long games is unchanged (1 hero, tier 1.5). The league exploiters fill the league over time (AlphaStar ran them for weeks): continued to ~54M at 23:31.
+
+Where today ends: the bold tries on the training setup each hold the plateau's level or lean up by ~20 (the learner's tax level; 10 layers +22 at 27M and no more after; league exploiters +20), none past the errors, and none changes the strategy (a one-hero tier-1 rush in every game). Next to scope with the user: the reward. The shaping's material potential pays for army now and nothing for research, hero levels or saved gold; a potential from a win-probability estimate would value tech and heroes by what they win.
+
+### 2026-11-26
+
+`fgself-261`'s continuation stopped at 34.1M (00:08) for the user's ask (resumable: its 17-27M result stands).
+
+**`fgself-262`** (00:08, code d1a79a7): **net-worth shaping** (the user: "try different reward shaping without an extra model first"). The potential was the material lead minus half of each side's bank (`--float-penalty 0.5`), research at nothing: buying a unit raised it by 1.5x the unit's cost, an upgrade by 0.5x, holding gold lowered it. Net worth needs no new code: `--float-penalty -1` counts the bank at face value and `--research-value 1` finished research at its cost. Spending is then neutral whatever it buys (a unit, an upgrade, a hall, saving for one), mining raises the potential (income and workers pay), and only combat's trades move it otherwise. From 252's average with its league and recipe; control: that average.
+
+`fgself-262` in training, by quarter hour: against insane without a target 0.76, 0.76, 0.67 (252: 0.86); head to head 0.299 against 236's average (137 games) and 0.323 against 252's (79), falling; the value's loss 0.0071 -> 0.0011 (still adapting to the new returns); more workers (10.6 a game against 7.6), less research and tech, no expansions. **Shut down 00:57 on the user's word** with it stopped at 12.3M (checkpoint 12,258,882 with its Adam state), sliding: unjudged. Net worth as is does not make the policy develop in its first 12M; whether the slide was the value's adaptation is open.
+
+Resumed 09:49 (12.3M) to its budget: against insane without a target 0.75-0.77 by quarter hour, 0.86 in the last (28 games); head to head **0.278 against 252's average (237 games)** and 0.319 against 236's (271), far under a raw policy's usual 0.35-0.47; the value's loss settled at ~0.0010 (252: 0.0005-0.0008). Its play: 9.2 workers a game past minute 10 (252: 7.6), research 1.3 (2.4), tier 1.46 (1.66), expansions 1.1% (2.8%), gold a minute 476 (483). **`fgself-262` (net-worth shaping): not kept**, stopped at 25.1M (10:37) without a burst: the training read is clear. Making spending neutral did not make the policy tech, take heroes or expand; it trained a few more workers and played its rush worse. The shaping's bias toward army was not what held the policy in the rush.
+
+**`fgself-261` resumed** (10:38, from 34.1M toward ~54M): do the league exploiters keep paying as the league fills?
+
+`fgself-261` continued at ~3,400 steps a second, GPU memory 24.1 GB (its limit): the league exploiters joined twice each (four of their snapshots in the league), the main policy 0.78-0.87 against insane without a target, head to head 0.477 against 252's average over the run (561 games). **It died at ~53.5M (12:15) on a GPU out-of-memory** in the eager pass that measures the gradient noise's terms: with two league exploiters the GPU is as full as with 10 layers (future runs of either: `--noise-scale 0 --noise-terms 0`). Its 44-54M average is the 30 checkpoints 44.1-53.4M. **burst-261b** (12:19-13:05): that average against its 17-27M one, 252's and 236's.
+- **`fgself-259` (the learner taxed against the AI): not kept.** Level with the control (1,856 ±29, few games), its -25% rung 0.50 against 0.43, its long games won 0.47 against 0.30, but no more heroes, tech or research in them. The pressure did not change what it builds.
+- The box's game service had exited at 15:55: pointed at the run's previous commit, its code was refused (the learner had relaunched on a newer one). The box must get the commit the launch line names.
+
 **The undead's starting ghoul moves back and forth** (the user, from `fgself-245`'s videos): not the creep lesson. The policy orders it "move (point)" and "smart (tree)" on alternating steps, 40-67 moves in the first two minutes, in games against the built-in AI with a target strategy, since `fgself-236` (also in 238, 241, 244; none without a target in the few replays). Cause open: an agent probes it (one game on the CPU, with and without a target).
 
 **The ghoul's back and forth: found, a fix merged** (15:12; `scripts/ghoul_probe.py`, a live game with `fgself-236`'s average on the CPU). A harvester right-clicked onto a tree ("smart (tree)", the tree order the policy gives a free ghoul) reads as current order `smart` for its whole first trip (a ghoul, peasant or peon 12-15 s; a wisp for as long as it stays), not `harvest`. In that state the policy answers with "move (point)" (0.86-0.93 in a target game; the move hangs on the target's items part), the move frees the ghoul, and the free ghoul gets "smart (tree)" again (0.92-0.97): a two-step cycle, learned in `fgself-236` (before it right-clicks drew no moves). Reading `harvest` the same policy leaves it alone. Not the lumber lesson (no label given), not a mask (the same 15 orders allowed throughout). In 240 steps of a target game: 61-76 moves and 40-60 lumber. Without a target 0-8 moves and 120-160 lumber: evaluation games are mildly affected. Peasants and peons have no such habit; wisps a little.
