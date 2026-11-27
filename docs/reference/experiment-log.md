@@ -2774,6 +2774,25 @@ Head to head the 44-53M average 0.455 against its own 17-27M one (168 games), 0.
 **League exploiters do not keep paying.** The second half falls back to (below) the start's level, as the 10-layer network's and the generations' did. **The pattern of the week**: every fork from a strong average leans up ~+20 in its first 17-27M average (250, 260, 261: 1,905-1,914) and gives it back with more training (253, 260's and 261's second halves: 1,847-1,888). The first window's lean is likely the average's own lift on a policy that has barely moved from its start, not the change.
 
 **`fgself-263`** (13:10, code eebdf7c): half the shaping (`--shaping 0.25`), from 252's average; control: that average. A cheap run of the user's line (other shaping without a model) while the next big step is chosen.
+
+`fgself-263` ran to 27.0M: in training its play was unchanged (development past 10 min as 252's, 0.82-0.88 against insane without a target), its raw head to head 0.427 against 252's average. Its 17-27M average (31 checkpoints) went into **burst-soup** with the model soup.
+
+**The model soup** (2026-11-26, the user: "big changes only"): `scripts/soup.py` averages the 17-27M averages of ten runs from one family (`fgself-241, 244, 249, 250, 252, 253, 255, 257, 259, 261`; all 5 layers, one config) into `runs/fullgame/soups/soup-2026-11-26.pt`. **burst-soup** (14:52-15:37, 1,049 games; the dashboard names soups `soup avg <name>` since this burst):
+
+| policy | rating | against insane, untaxed | agent at -25% income |
+|---|---|---|---|
+| the soup | 1,923 ±17 | 0.915 ±0.061 (76 games) | 0.50 (22) |
+| `fgself-261`'s 17-27M average | 1,920 ±13 | 0.985 ±0.024 (87) | 0.41 (16) |
+| `fgself-260`'s 17-27M average | 1,906 ±14 | — | — |
+| `fgself-252`'s average | 1,895 ±7 | 0.956 ±0.049 (81) | 0.52 (21) |
+| `fgself-236`'s average | 1,883 ±6 | — | — |
+| `fgself-263`'s 17-27M average | 1,796 ±23 | 0.877 ±0.074 (82) | 0.14 (21) |
+
+Head to head the soup 0.549 against 252's average (184 games), 0.519 against 261's (189), 0.661 against 263's (174).
+
+**The soup leans up, not proven**: +28 ±18 over 252's average (1.5 standard errors), level with 261's first window. Averaging ten runs' averages costs nothing (they share one basin) and lands where the best of them is; it is no big jump.
+
+**`fgself-263` (half the shaping) NOT KEPT: -99 ±24**, the largest fall of any change this month; at -25% income it won 0.14 against 0.50. The material shaping carries much of the policy's strength: with less of it the policy trades worse. So the dense reward is a strong lever, which is the case for a better dense reward (the win-probability shaping) over taking it away.
 - **`fgself-259` (the learner taxed against the AI): not kept.** Level with the control (1,856 ±29, few games), its -25% rung 0.50 against 0.43, its long games won 0.47 against 0.30, but no more heroes, tech or research in them. The pressure did not change what it builds.
 - The box's game service had exited at 15:55: pointed at the run's previous commit, its code was refused (the learner had relaunched on a newer one). The box must get the commit the launch line names.
 
@@ -2981,3 +3000,76 @@ Win rates against the other races, 96 games each unless noted. What a walking wo
 * lr 0.01 (tuned on `footmen2`) is far too high with 15 action heads: the KL per update was 1.0-1.5 (clip fraction 0.9) and the win rate peaked at 29%. The KL at a given lr grows with the number of heads (≈0.15 with 6, 0.3 with 9, 1.0+ with 15); lr 0.003 keeps it at 0.03-0.14.
 * Action masks: before masks, 94% of the from-scratch policy's casts on `mirror_mix_abil_hp400` were impossible. With them, it reached 39% at 0.9M steps against 35% without.
 * Updates per epoch are `replay_ratio × batch / minibatch`. With the minibatch equal to the batch (the old default), there was one update per epoch and learning was slow: `footmen2` reached 61% wins in 1M steps, against 97% with 16 updates.
+
+**`fgself-264`** (15:47-17:30, code f7960e8): the soup with twice the shaping (`--shaping 1.0`). In training it developed more than any run this week (past 10 minutes: tier 1.75, 3.5 researches, 8.8 workers against 252's 1.60, 2.2, 7.7) while its games against insane without a target slid from 0.90 to 0.72-0.79. **burst-264** (931 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income | long games (past 15 min): tier, research, won |
+|---|---|---|---|---|
+| the soup | 1,919 ±13 | 0.938 ±0.049 (73) | 0.29 (24) | 1.48, 1.1, 0.27 (31) |
+| `fgself-261`'s 17-27M average | 1,910 ±11 | 0.857 ±0.119 (74) | 0.39 (18) | 1.48, 1.2, 0.39 (40) |
+| `fgself-252`'s average | 1,892 ±7 | 0.881 ±0.063 (68) | 0.39 (18) | 1.33, 1.1, 0.40 (51) |
+| `fgself-264`'s 17-27M average | 1,845 ±14 | 0.859 ±0.082 (84) | 0.38 (25) | 1.86, 2.6, 0.54 (57) |
+
+Head to head 0.413 against the soup (144), 0.441 against 252's average (161). **NOT KEPT (-74 against the soup).** Twice the shaping develops more and wins more of the long games (0.54 against 0.27-0.40), but loses more of the rest: the material weight 0.5 sits at the top of a narrow peak (0.25: -99, 1.0: -74). (The ratings did not count the soup's games in a burst where it is an evaluation (tag `vs fullgame/soup-...pt`) until 0a78884; burst-264's and burst-soup's rows were re-read: the soup 1,919 ±13 over 1,340 games.)
+
+**`fgself-265`** (18:27, code 0a78884): **anchored on the soup**. The KL anchor (`--init`, forward KL 0.01 on every step) moves from `fgself-100` to the soup, which is also the start; 252's league and recipe; control: the soup. Its KL to the anchor starts at ~0.0007 (against ~0.11 to `fgself-100`). Its burst also rates `fgself-260`'s 27-36M average (the user asked about `fgself-260 h4`, the top of the ratings at 1,944 ±25: that hour's live policy, 202 of its 221 games head to head with the 236 and 252 averages; the hour's 28 checkpoints averaged).
+
+**burst-265** (20:07-20:53, 966 games), read after **a clean rebuild of the ratings** (21:00: the soup's games as an evaluation had been a "+shops" player of their own, the run name "soup" having no run.json, fixed 7e3d572; and the hand edits of the cache earlier today had counted the other policies' games of burst-soup and burst-264 twice; the old cache kept as `runs/.ratings-cache-v10.before-rescan-2026-11-26.json`; the rebuild takes 24 s):
+
+| policy | rating | against insane, untaxed (this burst) | agent at -25% income | long games: tier, research, won |
+|---|---|---|---|---|
+| `fgself-260`'s 27-36M average (10 layers) | 1,925 ±28 | 0.848 ±0.122 (67) | 0.42 (12) | 1.55, 1.3, 0.26 (44) |
+| the soup | 1,903 ±12 | 0.888 ±0.089 (84) | 0.60 (10) | 1.38, 1.0, 0.27 (26) |
+| `fgself-261`'s 17-27M average | 1,903 ±12 | — | — | — |
+| `fgself-252`'s average | 1,882 ±7 | 0.945 ±0.042 (76) | 0.21 (14) | 1.44, 1.0, 0.32 (41) |
+| `fgself-265`'s 17-27M average | 1,877 ±19 | 0.799 ±0.102 (80) | 0.41 (17) | 1.45, 0.6, 0.23 (40) |
+| `fgself-264`'s 17-27M average | 1,843 ±17 | — | — | — |
+| `fgself-263`'s 17-27M average | 1,785 ±25 | — | — | — |
+
+Head to head 265's average 0.510 against the soup (154), 0.520 against 252's (151), 0.405 against 260's 27-36M average (190).
+
+**`fgself-265` (anchored on the soup) NOT KEPT** (-26 ±23 against the soup; against insane human 0.67, undead 0.62). Anchoring on the strongest policy instead of October's does not lift the plateau: **the anchor hypothesis is not supported**, the anchor line rests.
+
+**The user's `fgself-260 h4`** (1,937 ±25, the 10-layer run's live policy in its fifth hour): that hour's 28 checkpoints averaged rate **1,925 ±28**, the best average so far but within the errors of the soup (+22 ±31); 260's other windows 1,897 (17-27M) and 1,882 (44-54M). Likely a high point of a noisy run, possibly the 10-layer network's real level.
+
+After the rebuild **the soup is +21 ±14 over 252's average**, level with 261's first window.
+
+**`fgself-266`** (21:01, code 7e3d572): the 10-layer network from 260's 27-36M average (Adam from 260's last), 260's recipe (`--noise-scale 0 --noise-terms 0`): does that window hold or climb? A filler run while the user decides on the fresh lineage. Controls: that average and the soup.
+
+**Bug finder 12** (2026-11-26 21:30, merged): (1) the evaluation worker's cfg lacked `--expand-lesson-until` (fgself-256's laptop games kept the hall's cost past its 660 s, the run's own evaluation games did not); (2) **late starts counted `--hunt-press` and `--creep-lesson-until` from their own clock**, not from the captured minute (as `--expand-lesson-from/-until` already did): fgself-255's late starts (a quarter of its games, the long games the press was for) pressed only from game minute 20-28, and fgself-257's late starts had creep lessons past minute 8 (5,810 of them): **both "not kept" verdicts are partly confounded**; (3) `--exploiter-adam saved` was read only with the main exploiter (`--exploiter-share` > 0): league exploiters without it would have had zeroed moments every life (no run affected). Checked and fine: the resume's network shapes, `--ref-kl-units`, `--curriculum-below learner`, the place floors, the league exploiters' Adam order, the soup's loading (one vocabulary across its ten runs). Left: the soup takes its last run's allowed-orders table (3-5 order pairs others allowed); `--curriculum-below learner`'s taxed games leave the AI member's record under `--win-balance` (fgself-259's statistics only).
+
+**The RL literature note** (`docs/proposals/rl-literature-2026-11-26.md`, a research agent on the user's request): ten ideas ranked against our numbers. New measurements in it: PPO's clip binds on 0.4% of the units (the step is set by lr alone), the raw `fgself-252` is 2.0% of the transformer layers' weight norm from its own average yet rates 100-250 lower, and the weights grew only 22% since October. Its top idea, **act with the average**: the raw policy that plays every training game (its sides, the opponent, the league's snapshots) is far weaker than the average we judge, so training may pick a strategy that survives that noise (the rush).
+
+**`--act-ema H`** (built, 9e37577): the games play an exponential moving average of the weights (half-life H agent steps; `ActEma`), so PPO's behaviour policy, GAE's values, the self-play opponent and the league's snapshots are the average's; saved as `averaged/ema-<steps>.pt` with each checkpoint (the ratings name it `<run> avg ema-<steps>`), taken up on a resume. The laptop's evaluation still plays the newest raw checkpoint (the raw policy's level, for the gap).
+
+**`fgself-266`** (10 layers from 260's best window) stopped at 4.8M for it (resumable). **`fgself-267`** (21:27, code 9e37577): **the games play the average**, `--act-ema 3500000` (about the 17-27M average's mean age), from the soup with 252's league and recipe. First updates: the average moves 0.16% of the way per update, its distance to the raw weights grows (0.05% after 15 updates), the clip binds on 0.3% of units. Judge: the EMA at ~27M and ~54M and the run's 17-27M average against the soup; kill at 54M if the EMA is not above the soup.
+
+**burst-267** (2026-11-26 23:10-23:56, 1,021 games):
+
+| policy | rating | against insane, untaxed | agent at -25% income | long games: tier, research, won |
+|---|---|---|---|---|
+| `fgself-267`'s EMA at 27.0M (the weights the games played) | 1,918 ±18 | 0.935 ±0.047 (87 games) | 0.68 (20) | 1.41, 0.9, 0.51 (51) |
+| `fgself-267`'s 17-27M average (raw checkpoints) | 1,916 ±28 | 0.934 ±0.050 (82) | 0.29 (14) | 1.47, 1.0, 0.47 (47) |
+| the soup | 1,907 ±11 | 0.906 ±0.062 (84) | 0.50 (18) | 1.39, 0.8, 0.35 (46) |
+| `fgself-252`'s average | 1,883 ±7 | 0.886 ±0.066 (87) | 0.33 (9) | 1.38, 1.1, 0.47 (47) |
+
+Head to head the EMA 0.503 against the soup (186), 0.483 against 267's own 17-27M average (174), 0.564 against 252's (164). **At 27M the EMA is level with the soup** (+11 ±21) and as good as the run's weight average over the same window: the moving average does what the averaging after the fact did, while the games play it. The test is the continuation: `fgself-267` resumed at 00:01 (27.0M, its EMA and Adam from the stop) toward ~54M; kill if the EMA at 54M is not above the soup.
+
+**Shut down** on the user's word (2026-11-27 00:55) with `fgself-267` stopped at 35.8M (its EMA `averaged/ema-0000000035765898.pt` and Adam saved): resume toward ~54M, then burst-267b (the EMA at 54M against the soup, the EMA at 27M and the 44-54M average).
+
+**burst-267b** (2026-11-27 11:38-12:29, 931 games; read with `scripts/ops.py burst`, built today on the user's request to script the routine checks):
+
+| policy | rating | against insane, untaxed | -25% | long games: tier, research, won |
+|---|---|---|---|---|
+| `fgself-267`'s EMA at 53.9M | 1,923 ±19 | 0.966 ±0.036 (56) | 0.52 (31) | 1.69, 1.2, 0.85 (13) |
+| `fgself-267`'s EMA at 27.0M | 1,922 ±16 | 0.921 ±0.073 (55) | 0.73 (22) | 1.57, 1.1, 0.64 (14) |
+| `fgself-267`'s 44-54M average (raw) | 1,914 ±29 | 0.983 ±0.026 (58) | 0.44 (24) | 1.67, 1.8, 0.88 (12) |
+| the soup | 1,910 ±10 | 0.927 ±0.060 (61) | 0.37 (26) | 1.56, 1.0, 0.56 (9) |
+
+Head to head the EMA at 54M 0.492 against the soup (179), 0.508 against itself at 27M (183), 0.528 against the 44-54M average (162).
+
+**Acting with the average: level, no climb (+13 ±21 over the soup at 54M), but no fall-back either.** Every fork from a strong average this week gave its lean back by 44-54M (`fgself-260`'s 1,882, 261's 1,867-1,872, 253's -48); 267's second half holds where its first was (EMA 1,923 at 54M as at 27M, its raw 44-54M average 1,914). One run and within the errors, but the shape matches the noisy-executor reading in part: acting with the average stops the slide, it does not lift the level. By the kill criterion it is not a climb. **`--act-ema 3500000` stays in the recipe** (it costs nothing and the games' policy is the one we judge). `fgself-267` continues toward ~81M (12:33; a background `ops.py budget` makes burst-267c at 80.9M): does it hold or slowly climb past 54M? Meanwhile the next build: the literature note's idea 3, conditioned exploiters (ROA-Star).
+
+**Lesson bug: the target game's camp lesson sent the heroes alone** (the user, 2026-11-27: in a video a night elf's heroes walked into the natural to die while its archers were elsewhere). In a game whose target has a second hall due, with `--macros-off creep` (the recipe's since `fgself-151`), the expansion lesson's camp branch taught the **heroes alone** to attack-move to the natural's creep camp every GAP steps, with no escort, no hit-point floor and no strength test (the early expansion lesson's `_early_camp` has all three). In `fgself-267`: 3,267 of 24,157 training games (13.5%) had these lessons, up to 100 a game (the video's game: 53); target games with them won 0.53 against the real AI, 0.78 without (confounded by the targets that ask for a hall). **Fixed** (c8aff33): the branch is `_early_camp`'s lesson (the heroes with the army within ESCORT, every hero above CREEP_HP, the group twice the camp). Live runs keep their pinned code: from the next launch on.
+
+**Conditioned exploiters merged** (a173e0b, a build agent): `--exploiter-z life` (the main exploiter draws one strategy per matchup at each life's start and plays all its games with it as its target; its league snapshots keep their maps: `league_spec.json`'s `z_maps`, `checkpoints/exploiter-<steps>.z.json`; rows `opp_z`) and `--exploiter-reset-to main` (a new life from the main's latest weights and Adam state). Late starts drop the life target as every target (~40% of the exploiter's games under the recipe's scenarios).

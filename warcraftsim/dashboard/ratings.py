@@ -50,6 +50,8 @@ _AVG = re.compile(r"(fgself-[\w.-]+)/averaged/([\w.-]+)\.pt")
 # head-to-head opponent that is a weight average is rated: selfplay tags the game "vs fgself-236/swa-43-53.pt", the
 # run and the file's name without its folder, which read as no checkpoint, so 8,366 such games had been dropped)
 _VS_AVG = re.compile(r"vs (fgself-[\w.-]+)/([\w.-]+)\.pt")
+_SOUP = re.compile(r"(?:soups|fullgame)/(soup[\w.-]*)\.pt")  # (a model soup, the mean of several runs' averages:
+# scripts/soup.py, runs/fullgame/soups/; "soup avg <name>", an average of its own)
 _HANDICAP = re.compile(r"\(real, agent -(\d+)%\)")  # (selfplay --eval-handicap's opponent name)
 # a policy's name in parts: "fgself-236/53275744" (a checkpoint), "fgself-236 avg swa-43-53" (a weight average),
 # "fgself-238 h3" (a run's policy in its hour 3), each with " +shops", " +z", " +zg" or " +human" after it or not
@@ -68,6 +70,9 @@ def checkpoint_name(path: str) -> str | None:
     a = _AVG.search(path)
     if a:
         return f"{a.group(1)} avg {a.group(2)}"
+    u = _SOUP.search(path)
+    if u:
+        return f"soup avg {u.group(1)}"  # (also a burst's head-to-head tag of one: "vs fullgame/soup-...pt")
     m = _CKPT.search(path)
     if m:
         return f"{m.group(1)}/{m.group(2)}"
@@ -344,8 +349,10 @@ class Ratings:
         return changed
 
     def _neutral(self, run: str) -> int:
-        """A run's --neutral (0: none, or no run.json)."""
+        """A run's --neutral (0: none, or no run.json; a soup's: its runs', all with the wares)."""
         cache = self.__dict__.setdefault("_neutrals", {})
+        if run == "soup":  # (scripts/soup.py's "soup avg <name>": the mean of runs that bought from the shops; with
+            return 2       # 0 its games as an evaluation were a "+shops" player of their own)
         if run not in cache:
             try:
                 cache[run] = int(json.loads((self.runs_dir / run / "run.json").read_text()).get("config", {}).get("neutral") or 0)
