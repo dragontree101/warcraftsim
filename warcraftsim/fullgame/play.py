@@ -231,9 +231,18 @@ class BCAgent:
                                for c, ok in zip(cmds, results)
                                if ok and hasattr(c, "unit") and (hasattr(c, "order") or hasattr(c, "building"))],
                               self.t, self.trees)
+        held = self.view.__dict__.setdefault("held_jobs", {}) if fx.GOLD_CAP else None
         for c, ok, res in zip(cmds, results, getattr(self, "sent_resources", [])):
             unit = getattr(c, "unit", None)
             if ok and unit is not None:
+                if held is not None:  # (--econ-masks bit 512: a job kept over a militia's or a burrow's stretch, below)
+                    if res is None and ((isinstance(c, ImmediateOrder) and c.order in fx.BACK_TO_WORK_CALLS)
+                                        or (isinstance(c, TargetOrder) and c.order == fx.BOARD)):
+                        job = self.view.assign.get(unit)
+                        if job is not None:  # (none now: the one kept at its call stays, for its back to work)
+                            held[unit] = job
+                    else:
+                        held.pop(unit, None)
                 if res is None:
                     self.view.assign.pop(unit, None)
                 else:
@@ -255,6 +264,11 @@ class BCAgent:
                         last[unit] = (c.order, float(c.x), float(c.y))
                     else:
                         last.pop(unit, None)
+        if fx.ORDER_MASKS & fx.QUICK_CANCELS:  # (--order-masks bit 32: each building's last train, research or tier the
+            trained = self.__dict__.setdefault("trained_at", {})  # game took, and when; commands())
+            for c, ok in zip(cmds, results):
+                if ok and isinstance(c, ImmediateOrder) and c.order >= TYPE_CODE:
+                    trained[c.unit] = self.t
         buying = getattr(self, "buying_since", {})
         tally = self.__dict__.setdefault("order_results", {})  # (per kind of order: sent, refused; the episode row)
         ctx = self.__dict__.setdefault("refused_ctx", [])  # (the first refused orders' context: the episode row)
@@ -452,6 +466,8 @@ class BCAgent:
         gold = self.view.__dict__.get("gold") if fx.GOLD_CAP else None  # (--econ-masks bit 512: this step's gold workers,
         gold_worker = fx.GOLD_CAP_WORKERS.get(fx.RACES[self.view.races[self.player]]) if gold is not None else None
         gold_added: dict[int, int] = {}  # View.step's; human and orc only. The step's gold orders sent, by mine)
+        escape = self._escapes() if fx.HERO_ESCAPE else None  # (--econ-masks bit 1024: hero -> its town portal's use)
+        camps = self.view.__dict__.get("creeps_known") if fx.CAMP_MASK else None  # (--econ-masks bit 2048: View.step's)
         for i in np.flatnonzero(np.asarray(order[:n])).tolist():  # (the units given an order: most are given none)
             c = int(order[i])
             oid, kind = self.orders[c]
@@ -461,6 +477,8 @@ class BCAgent:
             else:
                 res = fx.harvest_resource(oid, kind, None)
             unit = int(sel[i, fx.C_ID])
+            if escape and unit in escape:  # (--econ-masks bit 1024: the hero reads its town portal instead, below)
+                continue
             same = True  # (gold from another mine than its own: a transfer, not redundant)
             gold_mine = None
             if res == "gold" and kind == fx.UNIT:
@@ -491,6 +509,10 @@ class BCAgent:
                         self.sent_resources += [None] * (len(out) - len(self.sent_resources) - 1) + ["lumber"]
                     continue
                 gold_added[at] = gold_added.get(at, 0) + 1
+            if (camps is not None and oid in (ATTACK, fx.SMART) and int(sel[i, fx.C_FLAGS]) & fx.HERO
+                    and self._into_camp(sel, i, oid, kind, int(tgt[i]), int(bx[i]), int(by[i]), st, camps)):
+                self.hero_camp_masked = getattr(self, "hero_camp_masked", 0) + 1  # (--econ-masks bit 2048: into a creep
+                continue  # camp too strong for the hero's group; not sent, what it did)
             if self.full is not None and c >= self.full_from:  # (--full-vocab: its orders in the form the game takes them,
                 got = self._full(sel, i, c, oid, kind, int(tgt[i]), int(bx[i]), int(by[i]), st["n_own"], pay)  # or none)
                 if got is not None:
@@ -574,9 +596,17 @@ class BCAgent:
                 # (a frame cancelled: a quarter of its cost lost, and the game removes it outright; the policy cancelled
                 # its own frames 2-10 times a game, the cancel learned from the demonstrations' training queues; audit 9)
                 self.frame_cancels = getattr(self, "frame_cancels", 0) + 1
+            elif (kind == fx.IMMEDIATE and oid == CANCEL and fx.ORDER_MASKS & fx.QUICK_CANCELS
+                  and self.t - self.__dict__.get("trained_at", {}).get(unit, -10 ** 9) <= fx.QUICK_CANCEL_STEPS):
+                # (--order-masks bit 32: a cancel just after the building's train the game took, the policy's train/
+                # cancel loop: not sent, what it did)
+                self.quick_cancels = getattr(self, "quick_cancels", 0) + 1
             elif kind == fx.IMMEDIATE and fx.FUTILE_MASK and fx.USESLOT <= oid < fx.USESLOT + 6:
-                out.append(UseItem(unit, oid - fx.USESLOT))  # (--econ-masks bit 64: the item's use, the form the game
-                # takes; its slot's immediate order refused for every item tried, scripts/undead_probe.py)
+                slot = oid - fx.USESLOT  # (--econ-masks bit 64: the item's use, the form the game takes; its slot's
+                # immediate order refused for every item tried, scripts/undead_probe.py. A salve on the hero itself: used
+                # without a target it did nothing, features.SELF_TARGET_ITEMS)
+                held = int(sel[i, fx.C_ITEM0 + slot]) if sel.shape[1] > fx.C_ITEM0 + 5 else 0
+                out.append(UseItem(unit, slot, target=unit) if held in fx.SELF_TARGET_ITEMS else UseItem(unit, slot))
             elif kind == fx.IMMEDIATE:
                 if oid >= TYPE_CODE:
                     if produce(unit, oid, c):  # (a hero too: the first one's cost 0, the mask's costs)
@@ -680,6 +710,9 @@ class BCAgent:
             out += self._auto_skills(self.rows, out)  # (--macros 3: a skill point the policy left unspent)
         if fx.BURROW_MASK and fx.RACES[self.view.races[self.player]] == "orc" and getattr(self, "rows", None) is not None:
             out += self._stand_down(self.rows)  # (--econ-masks 128: peons back to work once the burrow is safe)
+        if escape:  # (--econ-masks bit 1024: in place of the policy's orders to those heroes, above)
+            self.last_sent += [(fx.USESLOT + c.slot, fx.POINT) for c in escape.values()]
+            out += escape.values()
         self.sent_resources += [None] * (len(out) - len(self.sent_resources))
         self.issued += len(out)
         return out
@@ -974,12 +1007,91 @@ class BCAgent:
         self.stood_down_n = getattr(self, "stood_down_n", 0) + len(out)
         return out
 
+    def _escapes(self) -> dict[int, Command]:
+        """--econ-masks bit 1024: this step's town portal escapes (herorules.escapes: a hurt hero in a lost fight away
+        from home) -> hero id -> its portal's use at its hall. The cast committed as a portal the policy reads
+        (committed: the policy's orders wait shopitems.PORTAL_STEPS); counted in tp_escapes, and in tp_escapes_home once
+        the hero stands within herorules.ESCAPE_HOME of that hall (_landed: the game answers False for a point's use
+        whatever it does, so this is what says the portal worked)."""
+        rows = getattr(self, "rows", None)
+        if rows is None or self.view is None:
+            return {}
+        hr = _lazy("herorules")
+        landing = self.__dict__.setdefault("escape_landing", {})
+        if landing:
+            self._landed(rows, landing, hr)
+        escaped = self.__dict__.setdefault("escaped_at", {})
+        casting = self.__dict__.setdefault("casting_until", {})
+        got = hr.escapes(rows, self.player, self.t, self.view.step_seconds, self.__dict__.get("_hero_rows") or {},
+                         escaped, casting)
+        out: dict[int, Command] = {}
+        for hid, slot, x, y in got:
+            out[hid] = UseItem(hid, slot, x=x, y=y)
+            casting[hid] = self.t + _shopitems().PORTAL_STEPS
+            escaped[hid] = self.t
+            landing[hid] = (self.t, x, y)
+            self.tp_escapes = getattr(self, "tp_escapes", 0) + 1
+        return out
+
+    def _landed(self, rows: np.ndarray, landing: dict, hr) -> None:
+        """--econ-masks bit 1024: each escape under way (hero -> its step, the hall's x, y) landed (the hero living within
+        ESCAPE_HOME of the hall: tp_escapes_home) or given up PORTAL_STEPS + LAND_SLACK steps on."""
+        for hid, (t0, x, y) in list(landing.items()):
+            r = rows[rows[:, fx.C_ID] == hid]
+            if len(r) and not int(r[0, fx.C_FLAGS]) & fx.DEAD and (
+                    (float(r[0, fx.C_X]) - x) ** 2 + (float(r[0, fx.C_Y]) - y) ** 2 <= hr.ESCAPE_HOME ** 2):
+                self.tp_escapes_home = getattr(self, "tp_escapes_home", 0) + 1
+                del landing[hid]
+            elif self.t - t0 > _shopitems().PORTAL_STEPS + hr.LAND_SLACK:
+                del landing[hid]
+
+    def _into_camp(self, sel: np.ndarray, i: int, oid: int, kind: int, k: int, bx: int, by: int, st: dict, camps) -> bool:
+        """--econ-masks bit 2048: whether hero row i's attack (an attack-move on a point; an attack on a unit, or a
+        right-click on another player's or a creep's; at a remembered enemy: an attack-move to where it was seen) goes
+        into a creep camp too strong for its group (herorules.camp_blocked). A right-click on a point is a move, on one's
+        own or a neutral building no attack: not looked at."""
+        rows = getattr(self, "rows", None)
+        if rows is None:
+            return False
+        if kind == fx.POINT:
+            if oid != ATTACK:
+                return False
+            x, y = fx.bins_world(bx, by, self.view.sign)
+        elif kind == fx.UNIT and 0 <= k < len(sel):
+            target = sel[k]
+            if oid == fx.SMART and (k >= st.get("ghost0", len(sel))
+                                    or int(target[fx.C_OWNER]) not in (1 - self.player, CREEP_OWNER)):
+                return False
+            x, y = float(target[fx.C_X]), float(target[fx.C_Y])
+        else:
+            return False
+        if not camps.near(x, y):  # (no camp known near the point: the step's other looks need not be made)
+            return False
+        camps.update(rows, self.player, self.t, force=True)  # (what it sees now: once a step at most)
+        return _lazy("herorules").camp_blocked(camps, rows, self.player, sel[i], x, y)
+
+    def hero_rule_counts(self) -> dict:
+        """--econ-masks bits 1024 and 2048: the episode row's counts. tp_escapes: town portal escapes sent,
+        tp_escapes_home: those after which the hero stood by its hall; hero_camp_masked: heroes' attacks into a creep camp
+        too strong for them not sent."""
+        out = {}
+        if fx.HERO_ESCAPE:
+            out["tp_escapes"] = getattr(self, "tp_escapes", 0)
+            out["tp_escapes_home"] = getattr(self, "tp_escapes_home", 0)
+        if fx.CAMP_MASK:
+            out["hero_camp_masked"] = getattr(self, "hero_camp_masked", 0)
+        return out
+
     def _to_trees(self, unit: int, current: int, gold, mine: int, xy: tuple) -> Command | None:
         """--econ-masks bit 512: a worker kept off a full gold mine harvests the tree nearest that mine's hall (nearest
         `xy`, the worker, with no hall by it; the harvest order, as bit 256 sends a right-click on a tree) -> the
-        command, or None: on lumber already (the view has it chopping, in a harvest cycle), or no tree known."""
+        command, or None: on lumber already (the view has it chopping, in a harvest cycle), a gold worker of another
+        mine that has room for it (a transfer kept off: it mines on where it is), or no tree known."""
         if self.view.assign.get(unit) == "lumber" and (current in fx.HARVESTING or current == fx.SMART):
             return None
+        own = gold.of.get(unit)  # (bug finder 14: a transfer between two worked mines into a full one had sent a gold
+        if own is not None and own != mine and not gold.full(own, unit):  # worker off its own mine to the full one's
+            return None  # trees; 271's two-base games masked 56-61 gold orders a game against 10-16 with one base)
         if not self.trees:
             return None
         hx, hy = gold.hall.get(mine) or xy
@@ -1079,6 +1191,9 @@ class BCAgent:
         rec["heal"] = any(v in HEAL_ITEMS for v in items)
         k = rows[rows[:, fx.C_ID] == killer] if killer else rows[:0]
         rec["killer"] = fx.rawcode(int(k[0, fx.C_TYPE])) if len(k) else None
+        esc = self.__dict__.get("escaped_at", {}).get(hid)  # (--econ-masks bit 1024: died within ESCAPE_GAP_S of a town
+        if esc is not None and (self.t - esc) * step_s <= _lazy("herorules").ESCAPE_GAP_S:  # portal escape: how long
+            rec["escape_s"] = round((self.t - esc) * step_s, 1)  # after it; died in the cast, or after the landing)
         return rec
 
     def _refusal(self, c, key: str, rows: np.ndarray) -> list:
@@ -1127,7 +1242,9 @@ class BCAgent:
         """--econ-masks bit 64 (features.FUTILE_MASK): unit row i's order one the game refuses (tested in real games,
         scripts/undead_probe.py): a burrowed crypt fiend's or a stone gargoyle's order but its way back, that way back on
         the unmorphed form; Death Coil or Holy Light on a unit that can't take it (features.spell_targets: own full
-        health, the caster itself, an enemy of the kind it heals); an item slot's immediate use that its item can't
+        health, the caster itself, an enemy of the kind it heals); a priest's heal or a moon well's recharge on a unit
+        of its own at full health (features.FULL_HEALTH_FUTILE; the recharge with its mana full too); an item slot's
+        immediate use that its item can't
         make (features.item_use_now: none, passive, or one that needs a target; the others go out as the item's use).
         (A harvest at a full mine: _mine.)"""
         row = sel[i]
@@ -1139,6 +1256,11 @@ class BCAgent:
             return True
         if oid in fx.FUTILE_SPELLS and kind == fx.UNIT:
             return not (0 <= k < len(sel) and k != i and bool(fx.spell_targets(oid, sel[k:k + 1], self.player)[0]))
+        if oid in fx.FULL_HEALTH_FUTILE and kind == fx.UNIT and 0 <= k < len(sel):  # (a heal on one of its own at full
+            tr = sel[k]  # health: features.FULL_HEALTH_FUTILE)
+            if int(tr[fx.C_OWNER]) == self.player and tr[fx.C_HP] >= tr[fx.C_MAXHP] and (
+                    not fx.FULL_HEALTH_FUTILE[oid] or tr[fx.C_MANA] >= tr[fx.C_MAXMANA]):
+                return True
         if kind == fx.IMMEDIATE and fx.USESLOT <= oid < fx.USESLOT + 6 and len(row) > fx.C_ITEM0 + 5:
             return not fx.item_use_now(int(row[fx.C_ITEM0 + oid - fx.USESLOT]), row)
         return False
