@@ -70,8 +70,8 @@ from . import techtree
 from .featnative import addr as _faddr, lib as _featlib, to_f16, to_f32_into as _to_f32_into
 from .trace import DEAD_FLAG, Production, material, research_material, research_values, shaped_extras, trace_step, unit_values, worker_valued  # noqa: F401
 from .play import unit_rows
-from .model import (FullGameNet, act, adapt_config, anchor_kl, arch_key, evaluate, fine_head, load, point_parts,
-                    pointer_label_ok, trained)
+from .model import (VALUE_INIT_WIDTH, VALUE_MAX, VALUE_MIN, VALUE_SIGMA, FullGameNet, act, adapt_config, anchor_kl,
+                    arch_key, evaluate, fine_head, load, point_parts, pointer_label_ok, trained, value_ce)
 from .teacher import Teacher, lumber_short, pace as teacher_pace
 from ..native import unit_from_row
 from .neutral import MERCENARIES as _MERCENARIES
@@ -200,6 +200,37 @@ def matmul_precision(tf32: bool):
         b.cuda.matmul.fp32_precision, b.mkldnn.matmul.fp32_precision = old[1], old[2]
 
 
+def packed_call(net: FullGameNet, x: torch.Tensor, G: int, NO: int, d: int, bf16: bool, generator, guided: bool,
+                mixed: bool, noise: dict | None = None) -> torch.Tensor:
+    """The network's act() from one packed input [B, W] (Inference._launch's rows) to one packed output [B, cols]: its
+    calls' function (Inference._fn; paststack.PastStack's per slot). `noise`: act's draws made by the caller (model.act)."""
+    # one tensor in and one out: each copy to or from the GPU is a driver call of its own
+    # (seven inputs were seven, seven outputs seven waits)
+    B = x.shape[0]
+    E = (x.shape[1] - G - 1 - NO - d) // (fx.F + 3)
+    a = E * fx.F
+    ent, glob = x[:, :a].reshape(B, E, fx.F), x[:, a:a + G]
+    a += G
+    typ, cur, mask = x[:, a:a + E].long(), x[:, a + E:a + 2 * E].long(), x[:, a + 2 * E:a + 3 * E] > 0.5
+    a += 3 * E
+    n_own, avail = x[:, a].long(), x[:, a + 1:a + 1 + NO] > 0.5
+    # (class 0, "none", always available, carries flags: 2 marks a shared-noise game's row; with guide,
+    # + 10 * round(10 * w) a guidance weight w)
+    flag = x[:, a + 1]
+    tens = torch.floor(flag / 10.0) if guided else torch.zeros_like(flag)
+    shared = flag - 10.0 * tens > 1.5
+    guide = torch.where(tens > 0, tens / 10.0, torch.ones_like(tens)) if guided else None
+    # (cache_enabled False: each call casts the weights it reads, so weights copied into them, a reloaded
+    # network's or a past snapshot's into its slot, are what the graph computes with)
+    with torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=bf16, cache_enabled=False):
+        out = act(net, ent, typ, cur, mask, glob, n_own, avail, x[:, a + 1 + NO:] if d else None,
+                  generator=generator, shared=shared, guide=guide, heads_fp32=mixed,
+                  **({"noise": noise} if noise is not None else {}))
+    return torch.cat([out["order"].float(), out["tgt"].float(), out["bx"].float(), out["by"].float(),
+                      out["logp"].float(), out["value"].float()[:, None], out["entropy"].float()[:, None]]
+                     + ([out["h"].float()] if d else []), 1)
+
+
 class Inference:
     """Batches the network calls of an actor's agents (one per game side) on the GPU."""
 
@@ -308,30 +339,7 @@ class Inference:
             bf16, gen, guided, mixed = self.bf16, self.generator, self.guide, self.mixed
 
             def packed_act(x):
-                # one tensor in and one out: each copy to or from the GPU is a driver call of its own
-                # (seven inputs were seven, seven outputs seven waits)
-                B = x.shape[0]
-                E = (x.shape[1] - G - 1 - NO - d) // (fx.F + 3)
-                a = E * fx.F
-                ent, glob = x[:, :a].reshape(B, E, fx.F), x[:, a:a + G]
-                a += G
-                typ, cur, mask = x[:, a:a + E].long(), x[:, a + E:a + 2 * E].long(), x[:, a + 2 * E:a + 3 * E] > 0.5
-                a += 3 * E
-                n_own, avail = x[:, a].long(), x[:, a + 1:a + 1 + NO] > 0.5
-                # (class 0, "none", always available, carries flags: 2 marks a shared-noise game's row; with guide,
-                # + 10 * round(10 * w) a guidance weight w)
-                flag = x[:, a + 1]
-                tens = torch.floor(flag / 10.0) if guided else torch.zeros_like(flag)
-                shared = flag - 10.0 * tens > 1.5
-                guide = torch.where(tens > 0, tens / 10.0, torch.ones_like(tens)) if guided else None
-                # (cache_enabled False: each call casts the weights it reads, so weights copied into them, a reloaded
-                # network's or a past snapshot's into its slot, are what the graph computes with)
-                with torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=bf16, cache_enabled=False):
-                    out = act(ref(), ent, typ, cur, mask, glob, n_own, avail, x[:, a + 1 + NO:] if d else None,
-                              generator=gen, shared=shared, guide=guide, heads_fp32=mixed)
-                return torch.cat([out["order"].float(), out["tgt"].float(), out["bx"].float(), out["by"].float(),
-                                  out["logp"].float(), out["value"].float()[:, None], out["entropy"].float()[:, None]]
-                                 + ([out["h"].float()] if d else []), 1)
+                return packed_call(ref(), x, G, NO, d, bf16, gen, guided, mixed)
             if self.fuse:  # (compiled at the shape's first calls, before its graph's capture)
                 packed_act = torch.compile(packed_act, dynamic=False)
             self._fns[net] = packed_act
@@ -599,8 +607,9 @@ class RemoteInference:
         else:
             loc.conn.send((loc.rid, [(key, {f: st.get(f) for f in ST_FIELDS}) for key, st in items]))
         while True:
-            if not loc.conn.poll(300):
-                raise RuntimeError("no answer from the inference server for 5 minutes")
+            if not loc.conn.poll(1200):  # (20 minutes: --infer-past-stack's first graph capture took 626 s,
+                # and at 5 minutes every waiting game of fgself-272's launch gave up, 163 of them)
+                raise RuntimeError("no answer from the inference server for 20 minutes")
             rid, out = unpack_reply(loc.conn.recv_bytes()) if sh is not None else loc.conn.recv()
             if rid == loc.rid:  # (not the answer to a request this thread gave up on)
                 break
@@ -725,9 +734,11 @@ def launch_round(groups: dict, nets: Nets, infer: Inference, past: Inference, sw
     return calls, used
 
 
-def warm_inference(nets: Nets, infer: Inference, past: Inference, swap: PastNet, keys: list[str]) -> None:
+def warm_inference(nets: Nets, infer: Inference, past: Inference, swap: PastNet, keys: list[str],
+                   past_slots: bool = True) -> None:
     """Capture every shape's graph now (the current network's; each past snapshot slot's, for each
-    architecture among `keys`): an inference thread next to the learner must not capture later."""
+    architecture among `keys`): an inference thread next to the learner must not capture later. `past_slots` False
+    (--infer-past-stack: the past snapshots' stacks capture their own, NativeServer): the current network's alone."""
     def dummy(n: int, G: int) -> dict:
         return {"n": n, "n_own": 1, "ent": np.zeros((n, fx.F), np.float32), "type": np.zeros(n, np.int64),
                 "cur": np.zeros(n, np.int64), "glob": np.zeros(G, np.float32), "avail": None, "h": None}
@@ -739,7 +750,7 @@ def warm_inference(nets: Nets, infer: Inference, past: Inference, swap: PastNet,
             infer._launch(net, [dummy(E, G)] * B)
             infer.wait()
     archs: dict[str, FullGameNet] = {}
-    for key in [None, *keys]:
+    for key in [None, *keys] if past_slots else ():
         src = net if key is None else nets.get(key)
         archs.setdefault(arch_key(src.config), src)
     for src in archs.values():
@@ -780,6 +791,7 @@ def inference_main(cfg: dict, conns: list, stop, in_thread: bool = False) -> Non
         torch.set_num_threads(2)
         alive = lambda: os.getppid() == cfg["learner_pid"]  # noqa: E731
     fx.set_inputs(cfg.get("inputs", 1), bool(cfg.get("privileged")))  # (the rows' width, the snapshots' inputs: model.load)
+    fx.set_inputs_summary(cfg.get("inputs_summary", 0))  # (--inputs-summary: the global vector's width)
     fx.set_masks(cfg.get("tech_mask", 0), cfg.get("valid_mask", 0))
     fx.set_neutral(cfg.get("neutral", 0))
     fx.set_macros(int(cfg.get("macros", 0) or 0))
@@ -1415,6 +1427,14 @@ def handicap_levels(spec) -> list:
     return [float(x) for x in str(spec or "").split(",") if x.strip() and 0.0 < float(x) < 1.0]
 
 
+def curriculum_tax(tax: float, cfg: dict, side: int) -> dict:
+    """The opponent's tax fields for a curriculum game at the level's `tax` (League.knobs): > 0 the AI's income taxed;
+    < 0 a bonus to the AI's income, or with --curriculum-below learner the learner's (`side`) income taxed by -tax."""
+    if tax < 0 and cfg.get("curriculum_below") == "learner":
+        return {"tax": -tax, "tax_side": side}
+    return {"tax": tax}
+
+
 def eval_handicap(cfg: dict, rng) -> float:
     """An evaluation matchup's handicap: with chance --eval-handicap-share one of --eval-handicap's levels, else 0."""
     levels = cfg.get("eval_handicap") or []
@@ -1764,6 +1784,8 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                            else {"name": f"eval-vs:{versus}", "kind": "past", "path": versus,
                                  "eval_tag": "vs " + "/".join(Path(versus).parts[-3::2])} if versus
                            else dict(_choose(rng, spec["agents"])))
+                    if not evaluating:  # (--exploiter-z life: its life strategies, the opponent side's targets)
+                        with_life_z(spec, opp)
                     if agents_only and not versus and not heur:  # races apart: the stronger one's income taxed (League.balance)
                         taxed, share = balance_tax(spec, races)
                         if cfg.get("win_balance"):  # (the model's cap: the races' balance until it is fitted)
@@ -1797,8 +1819,8 @@ def game_loop(wid: int, k: int, cfg: dict, infer: Inference, out_q, stop, render
                         opp["curriculum"] = now.get("level", 0.0)
                         if late:
                             opp["start"] = int(round(now.get("delay", 0.0) / cfg["step_seconds"]))
-                        if now.get("tax", 0.0) != 0:  # (< 0: a bonus, --curriculum-floor)
-                            opp["tax"] = now["tax"]
+                        if now.get("tax", 0.0) != 0:  # (< 0: a bonus, --curriculum-floor; or the learner's tax)
+                            opp.update(curriculum_tax(now["tax"], cfg, side))
                     # a video: the first game of a launch (its replay then holds just this game)
                     film = films and fresh and time.time() >= next_video and ai["kind"] != "lexploit"  # (a league
                     # exploiter's game: no video of the learner's)
@@ -1849,6 +1871,72 @@ def heuristic_strategy(cfg: dict, race: str, rng: random.Random) -> str:
     return spec if spec in STRATEGIES and STRATEGIES[spec].race == race else ""
 
 
+def life_matchup(race: str, opp: str) -> str:
+    """--exploiter-z life: a life map's key, the player's race against its opponent's ("human/orc")."""
+    return f"{race}/{opp}"
+
+
+def z_short(st: dict | None) -> str:
+    """A strategy's short name: its signature (narrow strategies: heroes|army), else its source and first items."""
+    if not st:
+        return ""
+    if st.get("sig"):
+        return str(st["sig"])
+    first = sorted((st.get("t") or {}).items(), key=itemgetter(1))[:4]
+    return f"{st.get('src', '?')}:" + "+".join(c for c, _ in first)
+
+
+def with_life_z(spec: dict, opp: dict) -> dict:
+    """--exploiter-z life: a game's opponent with its life strategies (`opp["z_map"]`, one per matchup) when the league's
+    spec has a map under its name ("z_maps": the main exploiter's current life as "exploiter", and each exploiter
+    snapshot that joined the league with its own life's): the main exploiter's games, a past member's, and a league
+    exploiter's against either. Its side plays them as targets in play_one (life_strategy). Rides in the spec, which
+    every machine's games read (the remote machines' too: no file of the run's needed there)."""
+    got = (spec.get("z_maps") or {}).get(opp.get("name"))
+    if got and opp.get("kind") in ("exploiter", "past", "lexploit"):
+        opp["z_map"] = got
+    return opp
+
+
+def life_strategy(opp: dict, races: list[str], s: int, side: int) -> dict | None:
+    """--exploiter-z life: side `s`'s target from its player's life strategies (opp["z_map"], with_life_z), the one for
+    its matchup. Only the opponent's side has one (1 - side: the main exploiter, an exploiter snapshot in the league,
+    or in a league exploiter's game its opponent); None for any other side, without a map, or for a matchup it lacks."""
+    zmap = opp.get("z_map")
+    if not zmap or s != 1 - side:
+        return None
+    return zmap.get(life_matchup(races[s], races[1 - s]))
+
+
+def side_strategy(cfg: dict, pool: dict, key: str, s: int, side: int, races: list[str], opp: dict, record: bool,
+                  rng) -> dict | None:
+    """The strategy a training game's side `s` (played by `key`) plays toward, unscaled; None: none. The learner's
+    current sides --z-share of their games (a filmed game's learner always), drawn for their matchup (winners first);
+    --exploiter-z life: the opponent's side with a life map (the main exploiter, an exploiter snapshot that joined the
+    league) its life's strategy for the matchup, in every game (life_strategy)."""
+    if key == "current":
+        if rng.random() < cfg.get("z_share", 0.5) or (record and s == side):
+            return strat.sample(pool, races[s], races[1 - s], rng, bool(cfg.get("z_winners", 1)), cfg.get("z_src", ""))
+        return None
+    return life_strategy(opp, races, s, side)
+
+
+def target_sides(cfg: dict, pool: dict | None, keys: dict, trained, side: int, races: list[str], opp: dict,
+                 record: bool, rng):
+    """play_one's target draw in a training game: (side, strategy) for each policy side with a target (`keys`: the
+    policies' keys by side; `trained`: the sides with a trajectory), lazily, side by side: the caller draws each one's
+    modes before the next side's strategy (the draws' order as before). A current side without a trajectory (a league
+    exploiter's opponent) none; without a pool (an evaluation game) none."""
+    if pool is None:
+        return
+    for s in sorted(keys):
+        if keys[s] == "current" and s not in trained:
+            continue
+        st = side_strategy(cfg, pool, keys[s], s, side, races, opp, record, rng)
+        if st is not None:
+            yield s, st
+
+
 _POOLS: dict[str, dict] = {}
 
 
@@ -1895,9 +1983,12 @@ RENDER_NICE = 10  # (the run's video renderer: frame-stepped, so a lower priorit
 # 32 threads from the niced games, 6% of the machine)
 TEACH_POINT = 0.5  # (--teach-point: the teacher's lessons' place in its loss, distill_loss)
 TEACH_FLOOR = None  # (--teach-floor P: (the floored order classes [O+1] on the learner's device, log P); main sets it)
+TEACH_FLOOR_PLACE = None  # (--teach-floor-orders moves: (the attack-move's class [O+1], log P): floored with its place)
+TEACH_FLOOR_POINTER = None  # (--teach-floor-orders harvest: (the harvest on a unit's class [O+1], log P): with its pointer)
+TEACH_FLOOR_LESSONS = None  # (--teach-floor-orders workers: (the workers' train classes [O+1], log P): the teacher's rows only)
 
 
-FLOOR_GROUPS = ("attack", "spells", "halls", "army", "upgrades")
+FLOOR_GROUPS = ("attack", "spells", "halls", "army", "upgrades", "moves", "harvest", "workers")
 
 
 def floor_classes(vocab: dict, groups=("attack", "spells")) -> torch.Tensor:
@@ -1905,7 +1996,8 @@ def floor_classes(vocab: dict, groups=("attack", "spells")) -> torch.Tensor:
     lesson's spells (teacher.SPELL_LESSONS, immolation's on and off) in any form the vocabulary has them, "halls" the
     expansion lesson's halls (a town hall, great hall or tree of life built at a point; a haunted gold mine on a mine),
     "army" the army lesson's units (teacher.ANTI_AIR, TIER_UNITS: their train orders), "upgrades" the upgrade lesson's
-    weapon and armor research (teacher.UPGRADES)."""
+    weapon and armor research (teacher.UPGRADES). ("moves", "harvest" and "workers": floor_place_classes,
+    floor_pointer_classes, floor_lesson_classes.)"""
     from .teacher import ANTI_AIR, ATTACK, HALL, SPELL_LESSONS, TIER_UNITS, TOGGLES, UPGRADES, _spell_tables
     from .neutral import fourcc
     bad = set(groups) - set(FLOOR_GROUPS)
@@ -1926,6 +2018,100 @@ def floor_classes(vocab: dict, groups=("attack", "spells")) -> torch.Tensor:
     m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
     for i, (oid, kind) in enumerate(vocab["orders"]):
         m[i + 1] = (int(oid), int(kind)) in forms or int(oid) in oids
+    return m
+
+
+def expand_lesson_from(cfg: dict, late_start: dict | None) -> float:
+    """--expand-lesson-from for a game's teachers: S (0: none). In a late start, whose clock starts at 0 at the captured
+    game's minute, what is left of S then (a second at least): S is a game second of the game the state is from, and
+    a state from minute 8-16 is past it. (A two-base start's state has no minute: S as it is.)"""
+    s = float(cfg.get("expand_lesson_from", 0.0) or 0.0)
+    if s > 0 and late_start is not None and late_start.get("minute"):
+        pace = cfg.get("lesson_time_scale") or teacher_pace(cfg["map"])
+        s = max(s - 60.0 * float(late_start["minute"]) / pace, 1.0)
+    return s
+
+
+def expand_lesson_until(cfg: dict, late_start: dict | None) -> float:
+    """--expand-lesson-until for a game's teachers: S (0: no limit). In a late start what is left of S then (a second at
+    least: a state from past S has no early expansion lessons), as expand_lesson_from."""
+    s = float(cfg.get("expand_lesson_until", 0.0) or 0.0)
+    if s > 0 and late_start is not None and late_start.get("minute"):
+        pace = cfg.get("lesson_time_scale") or teacher_pace(cfg["map"])
+        s = max(s - 60.0 * float(late_start["minute"]) / pace, 1.0)
+    return s
+
+
+def creep_lesson_until(cfg: dict, late_start: dict | None) -> float:
+    """--creep-lesson-until for a game's teachers: S (0: all game; the teacher's limit is S times its pace). In a late
+    start what is left of S then (a second at least: a state from past S has no creep lessons), as expand_lesson_until.
+    Taken as it was, a late start from minute 8-16 had its creep lessons for S more seconds of its own clock (fgself-257,
+    "the creep lesson as meant", --creep-lesson-until 480: 5,810 of its lessons in late starts, all past minute 8)."""
+    s = float(cfg.get("creep_lesson_until", 0.0) or 0.0)
+    if s > 0 and late_start is not None and late_start.get("minute"):
+        pace = cfg.get("lesson_time_scale") or teacher_pace(cfg["map"])
+        s = max(s - 60.0 * float(late_start["minute"]) / pace, 1.0)
+    return s
+
+
+def hunt_press_from(cfg: dict, late_start: dict | None) -> float:
+    """--hunt-press for a game's teachers: S (0: none; the teacher's own game second, no pace). In a late start what is
+    left of S then (a second at least: a state from past S presses from its start). Taken as it was, a late start from
+    minute 8-16 pressed only from S seconds of its own clock, game minute 20-28 at S 720 (fgself-255: a quarter of its
+    training games were late starts, the long games the press was for)."""
+    s = float(cfg.get("hunt_press", 0.0) or 0.0)
+    if s > 0 and late_start is not None and late_start.get("minute"):
+        s = max(s - 60.0 * float(late_start["minute"]), 1.0)
+    return s
+
+
+def floor_lesson_classes(vocab: dict, groups=()) -> torch.Tensor | None:
+    """--teach-floor-orders workers: the order classes [O+1] floored at --teach-floor on the heuristic teacher's own
+    lessons only (the rows marked "y_teach"; distill_loss): the races' workers' train orders, the early expansion
+    lesson's worker for the new mine (--expand-lesson-from), and a move at a point, the expansion lesson's acolyte
+    walking to a mine it does not see (the teacher's only move). A target's builder labels the train orders too
+    (--z-workers: the target's worker count), and those keep their push: floored by class, as floor_classes' groups
+    are, a target game's workers would be capped with them. None without the group."""
+    from .neutral import fourcc
+    from .teacher import RACE_WORKER
+    if "workers" not in groups:
+        return None
+    forms = {(fourcc(w), fx.IMMEDIATE) for w in RACE_WORKER.values()} | {(fx.MOVE, fx.POINT)}
+    m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
+    for i, (oid, kind) in enumerate(vocab["orders"]):
+        m[i + 1] = (int(oid), int(kind)) in forms
+    return m
+
+
+def floor_place_classes(vocab: dict, groups=()) -> torch.Tensor | None:
+    """--teach-floor-orders moves: the order classes [O+1] whose lessons teach their place alone, under a floor: the
+    attack-move (the creep lesson's, the expansion lesson's camp, the hunt lesson's). Such a lesson never pushes its
+    order, and pushes its point only while the point's chance given an attack-move is under --teach-floor-place
+    (distill_loss). An attack-move is a common order: a floor on the order holds nothing back; the place's loss pulled
+    every attack-move to the lesson's cells (fgself-245/246: the armies walked to the camps' spots all game, dead camps
+    too, 1,655 orders to one cell in a game), and the order's push alone made the army give 1.4-3.3 attack-moves a step
+    (fgself-247); each 0.05-0.18 against insane. None without the group."""
+    from .teacher import ATTACK
+    if "moves" not in groups:
+        return None
+    m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
+    for i, (oid, kind) in enumerate(vocab["orders"]):
+        m[i + 1] = (int(oid), int(kind)) == (ATTACK, fx.POINT)
+    return m
+
+
+def floor_pointer_classes(vocab: dict, groups=()) -> torch.Tensor | None:
+    """--teach-floor-orders harvest: the order classes [O+1] whose lessons teach their pointer alone, under a floor: the
+    harvest order on a unit (a gold mine: the expansion lesson's workers sent to the new mine). Harvest is a common
+    order, as the attack-move (floor_place_classes): such a lesson never pushes the order, and pushes its pointer (which
+    mine) only while the pointer's chance given the harvest order is under --teach-floor-pointer (distill_loss). None
+    without the group."""
+    from .teacher import HARVEST
+    if "harvest" not in groups:
+        return None
+    m = torch.zeros(len(vocab["orders"]) + 1, dtype=torch.bool)
+    for i, (oid, kind) in enumerate(vocab["orders"]):
+        m[i + 1] = (int(oid), int(kind)) == (HARVEST, fx.UNIT)
     return m
 
 
@@ -2527,6 +2713,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         bot = BCAgent(None, vocab, s, None, costs=cfg.get("costs_array"),  # (a research at its next level's cost: the
                       steps=research_steps(vocab, cfg["map"]) if cfg.get("costs_array") is not None else None)  # map's)
         bot.enc.mine_full = 12500.0 * mine_scale(cfg["map"])
+        bot.unit_values = cfg.get("values")  # (its hero deaths' armies around them: their cost, the episode row's)
         bot.begin(obs, race_ix)
         bots[s] = bot
         keys[s] = policy_key(cfg, opp, s, side)
@@ -2565,14 +2752,13 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
             m["workers"] = float(min(m["workers"], fx.worker_cap(race, 1)))
         return m
     pool = strategy_pool(cfg) if train else None
-    for s in trajs if pool is not None and replay is None else ():
-        if keys[s] == "current" and (random.random() < cfg.get("z_share", 0.5) or (record and s == side)):  # (not the
-            # exploiter's sides; a filmed game's learner always: its video shows how it plays a target)
-            st = strat.sample(pool, races[s], races[1 - s], random, bool(cfg.get("z_winners", 1)), cfg.get("z_src", ""))
-            if st is not None:
-                zm[s] = draw_modes(races[s])
-                zs[s] = target(cfg, bots[s].view, strat.scaled(st, cfg.get("z_time_scale", 1.0)), pool, races[s], vocab,
-                               zm[s])
+    # (target_sides, side_strategy: the learner's trained sides --z-share of their games, a filmed game's learner
+    # always: its video shows how it plays a target; --exploiter-z life: the opponent's side with a life map, the main
+    # exploiter's or an exploiter snapshot's, always, trained or not. The learner's untrained sides (a league exploiter's
+    # opponent): none)
+    for s, st in target_sides(cfg, pool, keys, trajs, side, races, opp, record, random) if replay is None else ():
+        zm[s] = draw_modes(races[s])
+        zs[s] = target(cfg, bots[s].view, strat.scaled(st, cfg.get("z_time_scale", 1.0)), pool, races[s], vocab, zm[s])
     if opp.get("eval_key") in ("current+z", "current+zg"):  # (--eval-z: the current policy's evaluation games with a target, AlphaStar's
         pool = strategy_pool(cfg)              # z at test time: drawn as in training, winners of the matchup first)
         st = strat.sample(pool, races[side], races[1 - side], random, True, cfg.get("z_src", "")) if pool else None
@@ -2703,9 +2889,26 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                                      and opp.get("kind") in ("self", "past", "exploiter"))),
                             spells=float(cfg.get("spell_lesson", 0.0) or 0.0),
                             attacks=float(cfg.get("attack_lesson", 0.0) or 0.0),
-                            hero_weights=hero_weights(cfg.get("first_hero_weights", "")))
+                            hero_weights=hero_weights(cfg.get("first_hero_weights", "")),
+                            hunt_press=hunt_press_from(cfg, late_start),
+                            creep_cap=int(cfg.get("creep_lesson_cap", 0) or 0),
+                            creep_until=creep_lesson_until(cfg, late_start),
+                            expand_from=expand_lesson_from(cfg, late_start),
+                            expand_share=float(cfg.get("expand_lesson_share", 1.0)),
+                            expand_reserve=int(cfg.get("expand_lesson_reserve", 0) or 0),
+                            expand_until=expand_lesson_until(cfg, late_start))
                  for s in trajs if keys[s] == "current"}
                 if cfg.get("teach") and replay is None else {})
+    # --expand-lesson-reserve is a rule of the agent's, not a lesson: the agent sides without lessons (an evaluation
+    # game's, a past opponent's) keep the due hall's cost too (teacher.Teacher.saving: no labels). Kept in training games
+    # alone it would be a help the policy has only there: it banks nothing by itself (scripts/expand_probe.py)
+    savers = ({s: Teacher(s, races[s], random.Random(), zs.get(s), pace=cfg.get("lesson_time_scale") or teacher_pace(cfg["map"]),
+                          expand_from=expand_lesson_from(cfg, late_start),
+                          expand_share=float(cfg.get("expand_lesson_share", 1.0)),
+                          expand_reserve=int(cfg.get("expand_lesson_reserve", 0) or 0),
+                          expand_until=expand_lesson_until(cfg, late_start))
+               for s in bots if s not in teachers}
+              if cfg.get("expand_lesson_reserve") and cfg.get("expand_lesson_from") and replay is None else {})
     # --teach-heuristic: a target drawn from the hand-written player's games (strategy.from_demos names the strategy) is
     # taught by that strategy itself: a HeuristicAgent of it shadows the side, never carried out, and its macro orders
     # (builds, training, research, tiers) label the side's steps as the teacher's lessons do
@@ -2790,6 +2993,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         for s, b in builders.items():  # (--z-build: the agent's orders leave the target's next item's cost)
             if s in bots:
                 bots[s].view.reserve = b.reserve
+        for s, tc in (*teachers.items(), *savers.items()):  # (--expand-lesson-reserve: the early hall's cost kept while it
+            if tc.expand_reserve and s in bots and s not in builders:  # is due; a game without a target has no builder)
+                bots[s].view.reserve = tc.hall_reserve(bots[s].enc)
         sts = {s: bot.observe(obs, t, rows) for s, bot in bots.items()}
         if capture_at is not None or record:  # (the research so far: --late-capture's state, a video's upgrades)
             late_game.note_research(research_seen, obs.events, rows)
@@ -2840,6 +3046,8 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
             # lost 40-90% of them every other step; audit 6)
             if tc.spells > 0:  # (--spell-lesson: the units' buffs from every step's events, immolation's state)
                 tc.note_buffs(obs.events)
+            if tc.creep_cap > 0:  # (--creep-lesson-cap: the creeps the side has killed this game)
+                tc.creeps_killed = prod.creeps.get(s, 0) if isinstance(prod.creeps, dict) else prod.creeps[s]
             if s in spans and trajs[s].steps:
                 av, oix = sts[s].get("avail"), bots[s].enc.order_index
                 can = (None if av is None else  # (the units the policy could train now: the army mix teaches only those)
@@ -2867,6 +3075,9 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
                     av = sts[s].get("avail")  # (the lessons that teach: labelled, and an order the policy could give)
                     tc.kept = getattr(tc, "kept", 0) + int(((y["y_order"] > 0) & (np.asarray(av)[y["y_order"]] if av is not None
                                                                                    else True)).sum())
+        for s, tc in savers.items():  # (--expand-lesson-reserve without lessons: whether the hall is due, for the next step)
+            if s in spans:
+                tc.saving(rows, obs.players.get(s), obs.game_time, t)
         for s, ha in hteach.items():  # (--teach-heuristic: the strategy's own macro orders as lessons)
             if s in spans and trajs[s].steps and obs.players.get(s) is not None:
                 ha.observe(obs, t)
@@ -3037,7 +3248,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         "gold": prod.row(side, obs)["gold"], "opponent_gold": prod.row(1 - side, obs)["gold"],  # (this game's)
         "orders": bots[side].issued if side in bots else 0,
         **({"curriculum": opp["curriculum"], "handicap": g.setup.slots[side].handicap,
-            "ai_delay": opp.get("start", 0) * cfg["step_seconds"], "ai_tax": opp.get("tax", 0.0)}
+            "ai_delay": opp.get("start", 0) * cfg["step_seconds"], "ai_tax": (-opp.get("tax", 0.0) if opp.get("tax_side") == side else opp.get("tax", 0.0))}
            if "curriculum" in opp else {}),
         # games between agents: the share of the learner's income taken (< 0: of the opponent's)
         **({"balance_tax": opp["tax"] if opp["tax_side"] == side else -opp["tax"]} if "tax_side" in opp else {}),
@@ -3057,6 +3268,7 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({"taught": teachers[side].taught, "taught_kept": getattr(teachers[side], "kept", 0)} if side in teachers else {}),
         **({"hunt_lessons": teachers[side].hunt_lessons, "hunt_found_at": teachers[side].hunt_found_at}
            if side in teachers and cfg.get("hunt_lesson") else {}),  # (--hunt-lesson; found_at: game seconds, or None)
+        **({"left": left_at_tie(unit_rows(obs, t))} if outcome[side] == 0 else {}),  # (a tie: what each side has left)
         **({"buy_orders": bots[side].bought, "buys": dict(getattr(bots[side], "buys", {}))}
            if side in bots and getattr(bots[side], "bought", 0) else {}),
         **({k: dict(getattr(bots[side], k, {})) for k in ("shop_bought", "merchant_bought", "item_uses", "items_gone")}
@@ -3069,13 +3281,28 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         **({"noop_repairs": bots[side].noop_repairs} if side in bots and getattr(bots[side], "noop_repairs", 0) else {}),
         **({"frame_cancels": bots[side].frame_cancels} if side in bots and getattr(bots[side], "frame_cancels", 0) else {}),
         **({"futile_orders": bots[side].futile_orders} if side in bots and getattr(bots[side], "futile_orders", 0) else {}),
+        # (--econ-masks bit 512: the gold orders not sent at a full mine, the engine's workers sent to the trees from one,
+        # the lumber harvests sent instead of either, and the steps the harvest class was masked: human and orc)
+        **({"gold_full_masked": getattr(bots[side], "gold_full_masked", 0),
+            "gold_full_engine": getattr(bots[side], "gold_full_engine", 0),
+            "gold_full_lumber": getattr(bots[side], "gold_full_lumber", 0),
+            "gold_full_steps": getattr(bots[side].view, "gold_full_steps", 0)}
+           if side in bots and fx.GOLD_CAP and races[side] in fx.GOLD_CAP_WORKERS else {}),
+        # (--econ-masks bits 1024, 2048: town portal escapes sent and landed, heroes' attacks into too strong camps not sent)
+        **(bots[side].hero_rule_counts() if side in bots and (fx.HERO_ESCAPE or fx.CAMP_MASK) else {}),
+        # (each of the learner's hero deaths: play.BCAgent._hero_death's record; logging only)
+        **({"hero_deaths": bots[side].hero_deaths} if side in bots and getattr(bots[side], "hero_deaths", None) else {}),
+        # (--inputs-summary: the enemy towers the learner's side knows at the end, its View.summary's fortress)
+        **({"towers_seen": bots[side].view.towers_seen()}
+           if side in bots and fx.SUMMARY and getattr(bots[side], "view", None) is not None else {}),
         # (--order-masks 2: the toggle classes the view's mask turned off, summed over the game's steps)
         **({"toggles_masked": bots[side].view.toggles.masked}
            if side in bots and getattr(getattr(bots[side], "view", None), "toggles", None) is not None else {}),
         **({k: getattr(bots[side], k) for k in ("militia_back", "militia_skipped", "stood_down_n") if getattr(bots[side], k, 0)}
            if side in bots else {}),
         **({"over_budget": bots[side].over_budget} if side in bots and getattr(bots[side], "over_budget", 0) else {}),
-        **{k: getattr(bots[side], k) for k in ("full_queue", "upgrading_refused", "loaded_orders", "frame_orders")
+        **{k: getattr(bots[side], k) for k in ("full_queue", "upgrading_refused", "loaded_orders", "frame_orders",
+                                                 "repeat_orders", "edge_orders", "quick_cancels")  # (--order-masks bits 8, 16, 32)
            if side in bots and getattr(bots[side], k, 0)},  # (the agent's orders not sent, by why; audit 11)
         **({"refused_ctx": bots[side].refused_ctx} if side in bots and getattr(bots[side], "refused_ctx", None) else {}),
         # the orders the game refused (the learner's side): their share, and the kinds refused most (audit 4: never measured)
@@ -3113,6 +3340,12 @@ def play_one(g, obs, cfg: dict, vocab: dict, races: list[str], side: int, opp: d
         # (the exploiter's version that played: a game begun before its restart is not the new one's, League.recorded)
         **({"exploiter_version": xv} if opp.get("kind") == "exploiter" and (xv := exploiter_version(keys.get(1 - side)))
            is not None else {}),
+        # (--exploiter-z life: the opponent's side played its life's strategy, the main exploiter's or an exploiter
+        # snapshot's: its short name and what it missed of it by the end. The row's "z" stays the learner's side's alone)
+        **({"opp_z": z_short(zs[1 - side]),
+            "opp_z_miss": strat.mismatch(made[1 - side], zs[1 - side], strat.scored(pool, races[1 - side], zs[1 - side]),
+                                         obs.game_time)}
+           if opp.get("z_map") and (1 - side) in zs and keys.get(1 - side) != "current" else {}),
         # (--league-exploiters: the row is the league exploiter's, at `side`; its version, and what it played)
         **({"league_exploiter": opp["lx"], "opponent_kind": opp.get("vs_kind"),
             **({"exploiter_version": xv} if (xv := exploiter_version(keys.get(side))) is not None else {})}
@@ -3270,8 +3503,11 @@ def actor_main(wid: int, cfg: dict, out_q, stop, render_q, conns: list | None = 
     _pin(cfg, "games")
     fx.ACTIVE_F = cfg.get("features", fx.F)  # (a spawned process: the learner's setting, --features)
     fx.set_geometry(*cfg.get("map_geometry", (fx.STARTS, fx.BIN_RANGE)))  # (and the map's frame)
+    fx.set_bounds(cfg.get("map_bounds"))  # (--order-masks bit 16: the map's bounds; None without it)
     fx.set_z(cfg.get("z_dim", 0))  # (and the global vector's strategy block)
     fx.set_inputs(cfg.get("inputs", 1), bool(cfg.get("privileged")))  # (and the inputs: --inputs, the masks, --opsd-*)
+    fx.set_inputs_summary(cfg.get("inputs_summary", 0))  # (--inputs-summary: the global vector's width; the box's games
+    # take it from the gateway's cfg, remoteactor.actor_settings)
     fx.set_masks(cfg.get("tech_mask", 0), cfg.get("valid_mask", 0))
     fx.set_neutral(cfg.get("neutral", 0))
     fx.set_macros(int(cfg.get("macros", 0) or 0))
@@ -3431,6 +3667,10 @@ class League:
         # first game: none of fgself-193's 705 games on the box was one)
         self.exploiter_path: str | None = None
         self.exploiter_life = 0  # (the version its current life began with: games of an earlier one count for none)
+        # (--exploiter-z life: its current life's strategies, one per matchup, the spec's z_maps["exploiter"]; and the
+        # lives drawn in the run)
+        self.exploiter_z: dict | None = None
+        self.exploiter_z_lives = 0
         self.lx = [LeagueExploiterRecord(i) for i in range(league_exploiters)]  # (--league-exploiters)
         self.lx_share = league_exploiter_share if league_exploiters > 0 else 0.0
         if exploiter_launch_share(exploiter_share, league_exploiters, league_exploiter_share) >= 1.0:
@@ -3507,8 +3747,12 @@ class League:
         old = m is self.exploiter and e.get("exploiter_version", self.exploiter_life) < self.exploiter_life
         return None if taxed or pulled or scen or old else m
 
-    def add_snapshot(self, path: Path, steps: int, name: str | None = None) -> None:
-        self.past.append(Member(name or f"past:{steps}", path=str(path), steps=steps))
+    def add_snapshot(self, path: Path, steps: int, name: str | None = None, z_path: Path | None = None,
+                     z_map: dict | None = None) -> None:
+        """`z_path`, `z_map` (--exploiter-z life: an exploiter snapshot's life strategies): its side plays them as its
+        targets in every game it plays (the spec's z_maps, with_life_z)."""
+        self.past.append(Member(name or f"past:{steps}", path=str(path), steps=steps,
+                                z_path=str(z_path) if z_path else None, z_map=z_map or None))
         movable = [i for i, m in enumerate(self.past) if not kept_for_good(m.name)]  # (--league-add's: for good)
         if len(movable) > self.max_past:  # keep the first (the clone) and the newest
             del self.past[movable[1]]
@@ -3529,6 +3773,7 @@ class League:
                 m = self.scripts.get(row["name"]) or self.real[row["name"]]
             elif row.get("path") and Path(row["path"]).exists():
                 m = Member(row["name"], path=row["path"], steps=row.get("steps", 0))
+                with_z_file(m, row.get("z_file"))  # (--exploiter-z life: an exploiter snapshot's strategies)
                 self.past.append(m)
             else:
                 continue
@@ -3569,6 +3814,7 @@ class League:
                 continue
             kind, _, rest = row["name"].partition(":")
             m = Member(row["name"] if "/" in rest else f"{kind}:{run}/{rest}", path=row["path"], steps=row.get("steps", 0))
+            with_z_file(m, row.get("z_file"))  # (--exploiter-z life: an exploiter snapshot keeps its strategies)
             m.wins, m.losses, m.draws = row.get("wins", 0.0), row.get("losses", 0.0), row.get("draws", 0.0)
             m.recent = list(row.get("recent") or [])
             self.past.append(m)
@@ -3635,7 +3881,12 @@ class League:
             agents += [{"name": m.name, "kind": "past", "path": m.path, "p": self.shares["past"] * (1 - f_share) * x / total}
                        for m, x in zip(rest, w)]
         model = self.win_balance.coef() if self.win_balance is not None else None
+        # (--exploiter-z life: the life strategies by the player's name, the opponent's in its games: with_life_z)
+        z_maps = {m.name: m.z_map for m in self.past if m.z_map}
+        if self.exploiter is not None and self.exploiter_z:
+            z_maps["exploiter"] = self.exploiter_z
         return {"launch": launch, "agents": agents, **({"balance": self.balance_taxes()} if self.balance else {}),
+                **({"z_maps": z_maps} if z_maps else {}),
                 **({"exploiter": self.exploiter_path} if self.exploiter is not None and self.exploiter_path else {}),
                 **({"league_exploiters": [{"index": x.index, "path": x.path, "opponents": self.lx_opponents(x.index)}
                                           for x in self.lx]} if self.lx else {}),
@@ -3696,7 +3947,7 @@ class League:
             p = m.win_rate()
             return {"name": m.name, "steps": m.steps, "games": m.games, "wins": m.wins, "losses": m.losses,
                     "draws": m.draws, "win_rate": p, "weight": share.get(m.name) if m.path else None,
-                    "path": m.path, "recent": m.recent}
+                    "path": m.path, "recent": m.recent, **({"z_file": m.z_path} if m.z_path else {})}
         summary = {"pfsp": self.pfsp, "members": [row(m) for m in [*self.scripts.values(), *self.real.values(), *self.past]],
                    "self": row(self.self_member), "level": {f"{n}|{r}": v for (n, r), v in self.level.items()},
                    "balance": self.balance,
@@ -3743,6 +3994,8 @@ class League:
             out[f"league/lexploiter{x.index}_resets"] = x.resets
         if self.lx:
             out["league/lexploiter_members"] = sum(1 for m in self.past if m.name.startswith(LX_PREFIX))
+        if any(m.z_map for m in self.past):  # (--exploiter-z life: the members that play their life's strategies)
+            out["league/z_members"] = sum(1 for m in self.past if m.z_map)
         return out
 
 
@@ -3925,44 +4178,106 @@ def distill_loss(net: FullGameNet, ev: dict, mb: dict, autocast, teach_scale: fl
     y = mb["y_order"]
     lp = torch.log_softmax(ev["logits"].float(), -1)
     lp_y = teach_floored(lp.gather(-1, y.unsqueeze(-1)).squeeze(-1), y)
+    if TEACH_FLOOR_LESSONS is not None and "y_teach" in mb:  # (--teach-floor-orders workers: the floor on the teacher's
+        # own lessons of these classes, floor_lesson_classes; a builder's label of the same order keeps its push)
+        lp_y = torch.where(TEACH_FLOOR_LESSONS[0][y] & mb["y_teach"], lp_y.clamp(max=TEACH_FLOOR_LESSONS[1]), lp_y)
     every = (own & (lp_y > -1e4)).float()  # (an order the unit can't get now: none of its business)
     if "y_only" in mb:  # (--z-build-labels: those steps label only the units the builder ordered, and each
         own = own & ((y > 0) | ~mb["y_only"][:, None])  # counts as one of all the step's own units: averaged over
     ok = (own & (lp_y > -1e4)).float()                   # the labelled ones alone, a rare label pulled the policy away)
+    y_x, y_y, y_f = point_parts(mb["y_x"], mb["y_y"])  # (--fine-points: the labels' bins, and their sub-cell)
+    # --teach-floor-orders moves: an attack-move's lesson teaches its place alone, and only while that place's chance
+    # given an attack-move is under the floor (`mv`: such a label; `ok_all`: with them). Its order is never pushed: an
+    # attack-move is a common order, a floor on it holds nothing back, and with the order pushed the army gave 1.4-3.3
+    # attack-moves a step (0.15 before; fgself-245..247, 0.05-0.18 against insane)
+    ok_all, mv = ok, None
+    if TEACH_FLOOR_PLACE is not None:
+        mv = (TEACH_FLOOR_PLACE[0][y] & (y_x >= 0)).float()
+        ok = ok * (1 - mv)
+    # --teach-floor-orders harvest: the same for a harvest on a unit and its pointer (`hv`: such a label): which mine is
+    # taught, only while that mine's chance given the harvest order is under the floor; the order never (a worker's
+    # commonest order: the expansion lesson's workers must not make every worker harvest again every step)
+    hv = None
+    if TEACH_FLOOR_POINTER is not None:
+        hv = (TEACH_FLOOR_POINTER[0][y] & (mb["y_ptr"] >= 0)).float()
+        ok = ok * (1 - hv)
     denom = every.sum().clamp(min=1)
     l_order = -(lp_y * ok).sum() / denom
-    ptr, xl, z = net.target_logits(ev["g"], ev["u"], mb["mask"], y, mb["ent"], mb.get("type"))  # (the caller's autocast)
-    y_x, y_y, y_f = point_parts(mb["y_x"], mb["y_y"])  # (--fine-points: the labels' bins, and their sub-cell)
-    yl = net.y_logits(z, y_x)
     # (masked means, not boolean indexing: every index or any() was a wait for the GPU)
     share = ok.sum() / denom
-    l_ptr = _masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], ok)) * share  # (--order-masks 1)
-    l_pt = _masked_ce(xl, y_x, ok) + _masked_ce(yl, y_y, ok)
-    if y_f is not None and fine_head(net):  # (the sub-cell given the labels' bins)
-        l_pt = l_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, ok)
-    l_pt = l_pt * share
     with torch.no_grad():
         issued = ok * (y > 0)
         acc = ((lp[..., 1:].argmax(-1) + 1 == y) * issued).sum() / issued.sum().clamp(min=1)
+    g_, u_, mask_, ent_, typ_ = ev["g"], ev["u"], mb["mask"], mb["ent"], mb.get("type")
+    y_ptr, y_teach, own_units = mb["y_ptr"], mb.get("y_teach"), mb["own"]
+    if "lab_idx" in mb:  # (--update-label-rows: the labelled steps alone through the target heads below. Every term from
+        # here on weighs the other steps 0 (their `ok`, the floors' masks and the teacher's lessons are 0 off the labelled
+        # steps), so the sums are the same, in another order; the padding indices, `lab_ok` False, weigh 0 too)
+        rows, keep = mb["lab_idx"], mb["lab_ok"]
+
+        def pick(t):
+            return None if t is None else t.index_select(0, rows)
+        kf = keep.float()[:, None]
+        g_, u_, mask_, ent_, typ_ = pick(g_), pick(u_), pick(mask_), pick(ent_), pick(typ_)
+        y, y_x, y_y, y_f, y_ptr, lp_y = pick(y), pick(y_x), pick(y_y), pick(y_f), pick(y_ptr), pick(lp_y)
+        ok, ok_all = pick(ok) * kf, pick(ok_all) * kf
+        mv = None if mv is None else pick(mv) * kf
+        hv = None if hv is None else pick(hv) * kf
+        y_teach = None if y_teach is None else pick(y_teach) & keep[:, None]
+        own_units = pick(own_units) & keep[:, None]
+    ptr, xl, z = net.target_logits(g_, u_, mask_, y, ent_, typ_)  # (the caller's autocast)
+    yl = net.y_logits(z, y_x)
+    ok_ptr, push_h = ok, None
+    if hv is not None:  # (the harvest lessons whose mine is under the floor: the pointer's loss alone)
+        with torch.no_grad():
+            pp = torch.log_softmax(ptr.float(), -1).gather(-1, y_ptr.clamp(min=0).long().unsqueeze(-1)).squeeze(-1)
+            push_h = hv * (pp < TEACH_FLOOR_POINTER[1]).float()
+        ok_ptr = ok + ok_all * push_h
+    l_ptr = (_masked_ce(ptr, y_ptr, pointer_label_ok(net, ptr, y_ptr, ok_ptr))  # (--order-masks 1)
+             * (share if hv is None else ok_ptr.sum() / denom))  # (the pointer's own rows' share)
+    ok_pt, push = ok, None
+    if mv is not None:  # (the attack-move's lessons whose place is under the floor: the place's loss alone)
+        with torch.no_grad():
+            pl = (torch.log_softmax(xl.float(), -1).gather(-1, y_x.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+                  + torch.log_softmax(yl.float(), -1).gather(-1, y_y.clamp(min=0).unsqueeze(-1)).squeeze(-1))
+            push = mv * (pl < TEACH_FLOOR_PLACE[1]).float()
+        ok_pt = ok + ok_all * push
+    l_pt = _masked_ce(xl, y_x, ok_pt) + _masked_ce(yl, y_y, ok_pt)
+    if y_f is not None and fine_head(net):  # (the sub-cell given the labels' bins)
+        l_pt = l_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, ok_pt)
+    l_pt = l_pt * (share if mv is None else ok_pt.sum() / denom)  # (the place's own rows' share)
     out = l_order + l_ptr + 0.5 * l_pt
     teach = torch.zeros((), device=out.device)
-    if teach_scale and "y_teach" in mb:  # (the heuristic teacher's lessons: rare, their own weight, --teach-coef)
-        tm = (mb["y_teach"] & mb["own"] & (lp_y > -1e4)).float()
+    if teach_scale and y_teach is not None:  # (the heuristic teacher's lessons: rare, their own weight, --teach-coef)
+        tm = (y_teach & own_units & (lp_y > -1e4)).float()
+        tm_p = tm  # (the lessons whose place is taught: all, but of the attack-move's only those under the floor)
+        tm_all = tm
+        if mv is not None:
+            tm_p = tm * (1 - mv) + tm * push
+            tm = tm * (1 - mv)
+        tm_q = tm  # (the lessons whose pointer is taught: all, but of the harvest's only those under the floor)
+        if hv is not None:
+            tm = tm * (1 - hv)
+            tm_q = tm + tm_all * push_h
         # (a lesson's place too, as the labels' l_pt: the hall at the natural, the camp's attack-move, the altar's spot,
         # the tree to chop. Without it a point lesson's order had --teach-coef and its place only --opd-coef's share
         # of l_pt, ~10-20x less: the policy learned "build a hall" and built it at home; bug finder 2026-11-10)
         # (--teach-point W: the place's weight; 0: as before 2026-11-10, the order and the pointer only)
         t_pt = torch.zeros((), device=out.device)
         if TEACH_POINT > 0:
-            t_pt = _masked_ce(xl, y_x, tm) + _masked_ce(yl, y_y, tm)
+            t_pt = _masked_ce(xl, y_x, tm_p) + _masked_ce(yl, y_y, tm_p)
             if y_f is not None and fine_head(net):
-                t_pt = t_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, tm)
-        if norm == "units":
-            teach = (-(lp_y * tm).sum() + (_masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], tm))
+                t_pt = t_pt + _masked_ce(net.fine_logits(z, y_x, y_y), y_f, tm_p)
+        if norm == "units" and (mv is not None or hv is not None):  # (the place's mean over its own lessons, `tm_p`,
+            # the pointer's over `tm_q`)
+            teach = (-(lp_y * tm).sum() + _masked_ce(ptr, y_ptr, pointer_label_ok(net, ptr, y_ptr, tm_q)) * tm_q.sum()
+                     + TEACH_POINT * t_pt * tm_p.sum()) / denom
+        elif norm == "units":
+            teach = (-(lp_y * tm).sum() + (_masked_ce(ptr, y_ptr, pointer_label_ok(net, ptr, y_ptr, tm))
                      + TEACH_POINT * t_pt) * tm.sum()) / denom
         else:
             teach = (-(lp_y * tm).sum() / tm.sum().clamp(min=1)
-                     + _masked_ce(ptr, mb["y_ptr"], pointer_label_ok(net, ptr, mb["y_ptr"], tm)) + TEACH_POINT * t_pt)
+                     + _masked_ce(ptr, y_ptr, pointer_label_ok(net, ptr, y_ptr, tm_q)) + TEACH_POINT * t_pt)
         out = out + teach_scale * teach
     return out, acc, teach.detach()
 
@@ -4205,6 +4520,21 @@ def parts_pass(net: FullGameNet, chunks: list[list[dict]], args, device) -> dict
 ANCHOR2: list = []  # (--ref2: a second KL anchor's network, set by main; none without it)
 
 
+REF_KL_UNITS = "all"  # (--ref-kl-units: main sets it)
+
+
+def anchor_units(ent, own):
+    """--ref-kl-units macro: `own` [N, O] kept only for the units that are workers or buildings (their features' flag
+    channels): the anchor's KL then pulls on production and economy alone, the army and the heroes free (the anchor
+    probe, 2026-11-24: 73% of the term was on army units and heroes, the anchor's known value on macro). "all": `own`."""
+    if REF_KL_UNITS == "all":
+        return own
+    from . import ordermasks as om
+    O = own.shape[1]
+    w = ((ent[:, :O, om.CH_STRUCT] > 0.5) | (ent[:, :O, om.CH_WORKER] > 0.5)).to(own.dtype)
+    return own * w
+
+
 def second_anchor_kl(ev: dict, b: dict, own, n_units, seq, args):
     """--ref2: the KL term towards the second anchor (--ref2-kl-mode), per unit summed over the units as the first
     anchor's; None without one."""
@@ -4215,6 +4545,29 @@ def second_anchor_kl(ev: dict, b: dict, own, n_units, seq, args):
         ev2 = evaluate(r2, b["ent"], b["type"], b["cur"], b["mask"], b["glob"], b["n_own"], b["order"], b["tgt"], b["bx"],
                        b["by"], b.get("avail"), seq=seq if r2.memory else None)
     return (anchor_kl(ev, ev2, args.ref2_kl_mode) * own).sum() / n_units
+
+
+def bins_value_loss(net: FullGameNet, ev: dict, ret: torch.Tensor, valid: torch.Tensor | None = None) -> tuple:
+    """--value-bins: the value's loss, HL-Gauss's cross-entropy (model.value_ce) mean over the steps (`valid` [N]: the
+    padding steps out) -> (the loss, its statistics: "value/mse" the expectation's squared error, as loss/value was
+    without bins; "value/width" the histograms' spread, the returns' units: near a Gaussian of this width the
+    cross-entropy pulls on the trunk as a squared error times 1 / width^2; "value/clipped" the returns outside the bins'
+    span, which the target clips). No host syncs: the CUDA-graph update calls it."""
+    lg = ev["vlogits"]
+    ce = value_ce(net, lg, ret)
+    with torch.no_grad():
+        y = ret.float() if ret.dim() == lg.dim() - 1 else ret.float().unsqueeze(-1)  # [N, parts]
+        p = torch.softmax(lg.float(), -1)
+        c = net.value_centers
+        m = (p * c).sum(-1)
+        width = ((p * c * c).sum(-1) - m * m).clamp(min=0).sqrt().mean(-1)
+        se = ((m - y) ** 2).sum(-1)
+        clipped = ((y < net.value_edges[0]) | (y > net.value_edges[-1])).float().mean(-1)
+    if valid is None:
+        return ce.mean(), {"value/mse": 0.5 * se.mean(), "value/width": width.mean(), "value/clipped": clipped.mean()}
+    n = valid.sum().clamp(min=1)
+    mean = lambda x: (x * valid).sum() / n  # noqa: E731
+    return mean(ce), {"value/mse": 0.5 * mean(se), "value/width": mean(width), "value/clipped": mean(clipped)}
 
 
 def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict], args, warmup: bool, device,
@@ -4274,13 +4627,18 @@ def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict]
             log_ratio = (ev["logp"] - mb["logp"]) * own
             ratio = log_ratio.exp()
             pg = -(torch.min(ratio * adv, ratio.clamp(1 - args.clip, 1 + args.clip) * adv) * own).sum() / n_units
-            se = (((ev["vparts"].float() - mb["ret_parts"]) ** 2).sum(-1) if "ret_parts" in mb and "vparts" in ev
-                  else (ev["value"] - mb["ret"]) ** 2)  # (--reward-parts: each part's value its own return)
-            if "valid" in mb:  # (the padding steps: no units, no value target)
-                valid = mb["valid"].float()
-                v_loss = 0.5 * (se * valid).sum() / valid.sum()
+            vstats = {}
+            if "vlogits" in ev:  # (--value-bins: HL-Gauss's cross-entropy; the value itself, as above, its expectation)
+                v_loss, vstats = bins_value_loss(net, ev, mb["ret_parts"] if "ret_parts" in mb and "vparts" in ev
+                                                 else mb["ret"], mb["valid"].float() if "valid" in mb else None)
             else:
-                v_loss = 0.5 * se.mean()
+                se = (((ev["vparts"].float() - mb["ret_parts"]) ** 2).sum(-1) if "ret_parts" in mb and "vparts" in ev
+                      else (ev["value"] - mb["ret"]) ** 2)  # (--reward-parts: each part's value its own return)
+                if "valid" in mb:  # (the padding steps: no units, no value target)
+                    valid = mb["valid"].float()
+                    v_loss = 0.5 * (se * valid).sum() / valid.sum()
+                else:
+                    v_loss = 0.5 * se.mean()
             entropy = (ev["entropy"] * own).sum() / n_units
             loss = args.vf_coef * v_loss - args.ent_coef * entropy
             if not warmup:
@@ -4292,7 +4650,7 @@ def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict]
                                       mb["order"], mb["tgt"], mb["bx"], mb["by"], mb["avail"],
                                       seq=seq if ref.memory else None)
                 kl = anchor_kl(ev, ev_ref, getattr(args, "ref_kl_mode", "reverse"))
-                ref_kl = (kl * own).sum() / n_units
+                ref_kl = (kl * anchor_units(mb["ent"], own)).sum() / n_units  # (--ref-kl-units)
                 # also while the value warms up: it shares the network's trunk, so training it alone
                 # moved the policy too (the KL to the clone doubled in the first five updates)
                 loss = loss + args.ref_kl * ref_kl
@@ -4346,7 +4704,7 @@ def ppo_update(net: FullGameNet, ref: FullGameNet | None, opt, steps: list[dict]
                 approx_kl = (((ratio - 1) - log_ratio) * own).sum() / n_units
                 clipfrac = (((ratio - 1).abs() > args.clip).float() * own).sum() / n_units
             for k, v in (("loss/policy", pg), ("loss/value", v_loss), ("loss/entropy", entropy), ("loss/kl", approx_kl),
-                         ("loss/clipfrac", clipfrac), ("loss/ref_kl", ref_kl), ("grad_norm", gn)):
+                         ("loss/clipfrac", clipfrac), ("loss/ref_kl", ref_kl), ("grad_norm", gn), *vstats.items()):
                 stats.setdefault(k, []).append(v.detach())
     net.eval()
     if meter is not None:
@@ -4462,6 +4820,20 @@ class Intake:
         return out
 
 
+def with_label_rows(mb: dict, seqs: list[list[dict]], B: int, T: int, K: int, device) -> bool:
+    """--update-label-rows K: the minibatch's labelled steps' rows (collate_seq's: sequence-major, B sequences of T)
+    as mb["lab_idx"] [K] (the rest padded with 0) and mb["lab_ok"] [K] (which are real), when at most K have labels;
+    distill_loss then runs the labels' target heads on those rows alone. More: nothing added (the whole minibatch, as
+    before) -> whether added."""
+    seqs = list(seqs) + [[]] * (B - len(seqs))
+    rows = np.flatnonzero([t < len(q) and "y_order" in q[t] for q in seqs for t in range(T)])
+    if len(rows) > K:
+        return False
+    mb["lab_idx"] = to_device(np.pad(rows, (0, K - len(rows))).astype(np.int64), device)
+    mb["lab_ok"] = to_device(np.arange(K) < len(rows), device)
+    return True
+
+
 class GraphedUpdate:
     """The update's minibatch step (every forward pass, the losses, the backward pass, the gradient's
     clip and Adam's step) as CUDA graphs, one per shape: the minibatch's entities padded to WIDTHS,
@@ -4556,18 +4928,24 @@ class GraphedUpdate:
             ratio = log_ratio.exp()
             pg = -(torch.min(ratio * adv, ratio.clamp(1 - args.clip, 1 + args.clip) * adv) * own).sum() / n_units
             valid = s["valid"].float()
-            se = (((ev["vparts"].float() - s["ret_parts"]) ** 2).sum(-1) if "ret_parts" in s and "vparts" in ev
-                  else (value - s["ret"]) ** 2)  # (--reward-parts: each part's value its own return)
-            v_loss = 0.5 * (se * valid).sum() / valid.sum().clamp(min=1)
+            vstats = {}
+            if "vlogits" in ev:  # (--value-bins: HL-Gauss's cross-entropy; static shapes, no syncs)
+                v_loss, vstats = bins_value_loss(net, ev, s["ret_parts"] if "ret_parts" in s and "vparts" in ev
+                                                 else s["ret"], valid)
+            else:
+                se = (((ev["vparts"].float() - s["ret_parts"]) ** 2).sum(-1) if "ret_parts" in s and "vparts" in ev
+                      else (value - s["ret"]) ** 2)  # (--reward-parts: each part's value its own return)
+                v_loss = 0.5 * (se * valid).sum() / valid.sum().clamp(min=1)
             entropy = (ev["entropy"] * own).sum() / n_units
             loss = args.vf_coef * v_loss - args.ent_coef * entropy + self.pg_coef * pg
-            out = {"loss/policy": pg, "loss/value": v_loss, "loss/entropy": entropy}
+            out = {"loss/policy": pg, "loss/value": v_loss, "loss/entropy": entropy, **vstats}
             ref_kl = torch.zeros((), device=self.device)
             if ref is not None and args.ref_kl > 0:
                 with torch.no_grad():
                     ev_ref = evaluate(ref, s["ent"], s["type"], s["cur"], s["mask"], s["glob"], s["n_own"],
                                       s["order"], s["tgt"], s["bx"], s["by"], s.get("avail"), seq=seq if ref.memory else None)
-                ref_kl = (anchor_kl(ev, ev_ref, getattr(args, "ref_kl_mode", "reverse")) * own).sum() / n_units
+                ref_kl = (anchor_kl(ev, ev_ref, getattr(args, "ref_kl_mode", "reverse"))
+                          * anchor_units(s["ent"], own)).sum() / n_units  # (--ref-kl-units)
                 loss = loss + args.ref_kl * ref_kl
             out["loss/ref_kl"] = ref_kl
             ref2_kl = second_anchor_kl(ev, s, own, n_units, seq, args)
@@ -4717,11 +5095,14 @@ class GraphedUpdate:
         seqs = pieces(chunks, args.seq_len)
         per_mb = max(1, args.minibatch // args.seq_len)
         labels = getattr(args, "opd_coef", 0.0) > 0
+        K = int(getattr(args, "update_label_rows", 0) or 0) if labels else 0
         for _ in range(epochs):
             widths = np.array([max(s["n"] for s in q) for q in seqs])
             for idx in minibatches(widths, per_mb, args.pad_groups):
                 width = _width(int(widths[idx].max()), self.widths)
                 mb = collate_seq([seqs[i] for i in idx], device, width=width, B=per_mb, T=args.seq_len, labels=labels)
+                if K:  # (--update-label-rows: the labelled steps' rows, as collate_seq lays the steps out)
+                    with_label_rows(mb, [seqs[i] for i in idx], per_mb, args.seq_len, K, device)
                 b = None
                 if bc_iter is not None and args.bc_coef > 0:
                     b = dict(next(bc_iter))
@@ -4856,6 +5237,72 @@ class EmaAnchor:
         return path.name
 
 
+class ActEma:
+    """--act-ema H: the games play an exponential moving average of the weights instead of the raw ones (the literature
+    note of 2026-11-26, idea 1: a run's raw policy rates 100-250 below its own weight average, so every training game, its
+    own sides, the self-play opponent and the league's snapshots, was played by a policy far weaker than the one judged).
+    After each update every floating weight and buffer of `act` moves 1 - 0.5 ** (steps / H) of the way to the learner's
+    (a half-life of H agent steps); the others are copied. `act` is what publish() sends to the games (current.pt), so
+    the behaviour log-probabilities and values the games record, PPO's ratio and GAE, are the average's; the league's
+    snapshots are its weights. Saved with every checkpoint as averaged/ema-<steps>.pt (the ratings: "<run> avg ema-...")
+    and taken up again on a resume; a fork starts it from its starting weights."""
+
+    def __init__(self, net: FullGameNet, half_life: float):
+        self.net, self.half_life = net, float(half_life)
+        self.act = type(net)(**net.config).to(next(net.parameters()).device).eval()
+        self.act.load_state_dict(net.state_dict())
+        for q in self.act.parameters():
+            q.requires_grad_(False)
+        sa, sn = self.act.state_dict(), net.state_dict()  # (views of the modules' own tensors: in place updates them)
+        self.fa = [sa[k] for k in sa if sa[k].is_floating_point()]
+        self.fn = [sn[k] for k in sa if sa[k].is_floating_point()]
+        self.oa = [sa[k] for k in sa if not sa[k].is_floating_point()]
+        self.on = [sn[k] for k in sa if not sa[k].is_floating_point()]
+
+    @torch.no_grad()
+    def step(self, steps: int) -> float:
+        """The average a step towards the learner's weights after an update of `steps` agent steps -> the share moved."""
+        tau = 1.0 - 0.5 ** (max(int(steps), 0) / self.half_life)
+        if self.fa:
+            torch._foreach_lerp_(self.fa, self.fn, tau)
+        for a, n in zip(self.oa, self.on):
+            a.copy_(n)
+        return tau
+
+    @torch.no_grad()
+    def distance(self) -> float:
+        """How far the average is from the learner's weights, over their norm (L2 over all floating weights)."""
+        if not self.fa:
+            return 0.0
+        d = torch.stack(torch._foreach_norm(torch._foreach_sub(self.fa, self.fn))).norm()
+        return float(d / torch.stack(torch._foreach_norm(self.fn)).norm().clamp_min(1e-12))
+
+    @staticmethod
+    def path(run_dir: Path, checkpoint: str | Path) -> Path:
+        """The average's file beside a checkpoint: averaged/ema-<the checkpoint's steps>.pt."""
+        return Path(run_dir) / "averaged" / f"ema-{Path(checkpoint).stem}.pt"
+
+    def save(self, run_dir: Path, vocab: dict, agent_steps: int, update: int) -> Path:
+        dest = self.path(run_dir, f"{agent_steps:016d}.pt")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        torch.save({"model": {k: v.detach().cpu() for k, v in self.act.state_dict().items()}, "config": self.act.config,
+                    "vocab": vocab, "agent_steps": agent_steps, "update": update, "act_ema": self.half_life}, tmp)
+        tmp.replace(dest)
+        return dest
+
+    def resume(self, run_dir: Path, checkpoint: str | Path | None) -> Path | None:
+        """The average as it was at `checkpoint` (a resume) -> its file; None (none saved: it starts from the weights)."""
+        if checkpoint is None:
+            return None
+        src = self.path(run_dir, checkpoint)
+        if not src.exists():
+            return None
+        self.act.load_state_dict(torch.load(src, map_location=next(self.act.parameters()).device,
+                                            weights_only=False)["model"])
+        return src
+
+
 def save_checkpoint(path: Path, net: FullGameNet, opt, vocab: dict, agent_steps: int, update: int, keep_opt: int = 3,
                     ema: EmaAnchor | None = None) -> None:
     """A checkpoint, and Adam's state next to it (<steps>.adam; the newest `keep_opt` kept): a fork or a
@@ -4915,12 +5362,22 @@ def load_optimizer(opt, checkpoint: Path, device, lr: float, net: FullGameNet | 
         # the policy's inputs grown in the middle (model.grow_glob): its state the same way (padded at the end, the
         # clock's and the privileged inputs' columns had taken others' state)
         from .model import glob_layout, grow_glob
-        _, gx_old, z_old, G_old = glob_layout(torch.load(checkpoint, map_location="cpu", weights_only=False))
-        for k, v in list(opt.state[w].items()):
-            if torch.is_tensor(v) and v.dim() == 2 and v.shape[0] == w.shape[0] and v.shape[1] < w.shape[1]:
-                grown = grow_glob(v, net.config, gx_old, z_old, G_old)
+        old_ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        _, gx_old, z_old, G_old = glob_layout(old_ck)
+        for k, v in list(opt.state[w].items()):  # (--inputs-summary's columns cut too: a restart without them)
+            if torch.is_tensor(v) and v.dim() == 2 and v.shape[0] == w.shape[0] and v.shape[1] != w.shape[1]:
+                grown = grow_glob(v, net.config, gx_old, z_old, G_old, bool(old_ck["config"].get("privileged")))
                 if grown.shape == w.shape:  # (else padded at the end, below)
                     opt.state[w][k] = grown
+    head = net.value_head[-1] if net is not None and getattr(net, "vbins", 0) else None
+    for p in head.parameters() if head is not None else ():  # (--value-bins over a scalar head's state, a fork: the
+        st = opt.state.get(p, {})  # binned layer is new (model.bin_value), its moments from zero and its step 0 as a
+        if any(torch.is_tensor(v) and v.dim() > 0 and v.shape != p.shape for v in st.values()):  # fresh Adam's; padded
+            for k, v in list(st.items()):  # below, its first bin's row would have had the scalar's moments)
+                if torch.is_tensor(v):
+                    st[k] = torch.zeros_like(p) if v.dim() > 0 else torch.zeros_like(v)
+                elif isinstance(v, (int, float)):
+                    st[k] = type(v)(0)
     for g in opt.param_groups:  # inputs added since (model.load: columns at the end of a weight): their state zeros
         for p in g["params"]:
             for k, v in opt.state.get(p, {}).items():
@@ -4972,6 +5429,147 @@ def run_start_state(run_dir: Path, net: FullGameNet, device) -> dict | None:
     if set(state) != set(own) or any(tuple(state[k].shape) != tuple(own[k].shape) for k in own):
         return None
     return {k: v.detach().to(device=own[k].device, dtype=own[k].dtype).clone() for k, v in state.items()}
+
+
+def left_at_tie(rows: np.ndarray) -> dict:
+    """What each side has left when a game ends undecided (the episode row's "left"): its living buildings by type, how
+    many of them the other side sees at that moment, its army (heroes with it) and its workers. Why a tie did not end:
+    a base the other side never found (buildings, none seen), or one it sees and does not take (81% of the ties of
+    fgself-251/252 had undead on a side, with eight nerubian towers in the long games)."""
+    out, fl = {}, rows[:, fx.C_FLAGS]
+    for s in (0, 1):
+        own = rows[(rows[:, fx.C_OWNER] == s) & (fl & fx.DEAD == 0)]
+        f = own[:, fx.C_FLAGS]
+        b = own[f & fx.STRUCTURE > 0]
+        types: dict = {}
+        for c in b[:, fx.C_TYPE].tolist():
+            types[fx.rawcode(int(c))] = types.get(fx.rawcode(int(c)), 0) + 1
+        out[str(s)] = {"buildings": types, "seen": int(((b[:, fx.C_VIS] >> (1 - s)) & 1).sum()),
+                       "army": int((f & (fx.STRUCTURE | fx.WORKER) == 0).sum()), "workers": int((f & fx.WORKER > 0).sum())}
+    return out
+
+
+def adam_snapshot(opt) -> list[dict]:
+    """An optimizer's state per parameter, in the parameters' order (copies): what adam_restore puts back."""
+    return [{k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in opt.state.get(q, {}).items()}
+            for g in opt.param_groups for q in g["params"]]
+
+
+def adam_restore(opt, snapshot: list[dict]) -> None:
+    """`opt`'s state set to `snapshot` (adam_snapshot of an optimizer over the same parameters) in place: the CUDA
+    graphs keep its tensors' addresses. --exploiter-adam saved: an exploiter starts over with the Adam state its
+    starting weights were saved with. With the state zeroed it fell from the start's level to 0.39-0.40 against the
+    learner in each of its three lives (fgself-244): the first steps of a fresh Adam on trained weights are the
+    damage forks without an .adam file showed."""
+    params = [q for g in opt.param_groups for q in g["params"]]
+    for q, saved in zip(params, snapshot):
+        st = opt.state[q]
+        for k, v in saved.items():
+            if isinstance(v, torch.Tensor) and isinstance(st.get(k), torch.Tensor):
+                st[k].copy_(v)
+            else:
+                st[k] = v.detach().clone() if isinstance(v, torch.Tensor) else v
+
+
+def adam_copy(src, dst) -> None:
+    """`src`'s Adam state into `dst` (an optimizer over parameters of the same shapes, in the same order), in place where
+    `dst` has the tensor: the CUDA graphs keep its addresses. A parameter `src` has no state for (never stepped) gets
+    `dst`'s zeroed, a fresh Adam's. --exploiter-reset-to main: a new exploiter life with the main's moments."""
+    dparams = [(q, bool(g.get("capturable") or g.get("fused"))) for g in dst.param_groups for q in g["params"]]
+    sparams = [q for g in src.param_groups for q in g["params"]]
+    if len(dparams) != len(sparams) or any(tuple(q.shape) != tuple(p.shape) for (q, _), p in zip(dparams, sparams)):
+        raise ValueError("adam_copy: the optimizers' parameters differ")
+    for (q, on_device), p in zip(dparams, sparams):
+        saved, st = src.state.get(p, {}), dst.state[q]
+        if not saved:
+            for v in st.values():
+                if isinstance(v, torch.Tensor):
+                    v.zero_()
+            continue
+        for k, v in saved.items():
+            if isinstance(v, torch.Tensor) and isinstance(st.get(k), torch.Tensor) and st[k].shape == v.shape:
+                st[k].copy_(v)
+            elif isinstance(v, torch.Tensor):  # (a step count where `dst` keeps it: on the device for a capturable or
+                st[k] = v.detach().to(q.device if (k != "step" or on_device) else "cpu").clone()  # fused one)
+            else:
+                st[k] = v
+
+
+def exploiter_from_main(xnet, xopt, net, opt) -> None:
+    """--exploiter-reset-to main (ROA-Star's exploitative exploiters): a new exploiter life from the main network's
+    latest weights (`net`'s state; with --act-ema the trained weights, not the average the games play) and its Adam
+    state (`opt`'s), copied in place: the exploiter's CUDA graphs keep their tensors' addresses. On the learner's
+    stream, as publish() reads the weights after an update and the start's reset copies x_init (no device-wide
+    synchronize: the inference loop's work in this process goes on)."""
+    xnet.load_state_dict(net.state_dict())
+    adam_copy(opt, xopt)
+
+
+LIFE_Z_FILE = "exploiter.z.json"  # (--exploiter-z life: the main exploiter's current life's strategies, in run_dir)
+
+
+def draw_life_z(pool: dict, rng: random.Random, src: str = "") -> dict[str, dict]:
+    """--exploiter-z life: one strategy per matchup (the exploiter's race against its opponent's: 16), drawn as the
+    learner's targets are (strategy.sample: winners of the matchup first; `src`: --z-src), copies of the pool's."""
+    out = {}
+    for a in strat.RACES:
+        for b in strat.RACES:
+            st = strat.sample(pool, a, b, rng, winners=True, src=src)
+            if st is not None:
+                out[life_matchup(a, b)] = json.loads(json.dumps(st))
+    return out
+
+
+def save_life_z(path: Path, zmap: dict, life: int, lives: int = 0, steps: int = 0) -> Path:
+    """A life's strategies as a file (exploiter.z.json for the current life; checkpoints/exploiter-<steps>.z.json beside
+    a snapshot that joined the league): `life` the exploiter's version it began with, `lives` the run's lives drawn."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"life": int(life), "lives": int(lives), "steps": int(steps), "map": zmap}))
+    tmp.replace(path)
+    return path
+
+
+def load_life_z(path) -> dict | None:
+    """save_life_z's file ({"life", "lives", "steps", "map"}), None when missing or unreadable."""
+    try:
+        got = json.loads(Path(path).read_text())
+    except (OSError, ValueError, TypeError):
+        return None
+    return got if isinstance(got, dict) and isinstance(got.get("map"), dict) else None
+
+
+def with_z_file(m: Member, path: str | None) -> Member:
+    """A league member's life strategies from its file (league.json's "z_file": an exploiter snapshot's,
+    --exploiter-z life); a file gone leaves it without, as before (said once)."""
+    if not path:
+        return m
+    got = load_life_z(path)
+    if got is None:
+        print(f"note: {m.name}: its life strategies ({path}) are gone: it plays without targets", flush=True)
+        return m
+    m.z_path, m.z_map = str(path), got["map"] or None
+    return m
+
+
+def start_life_z(run_dir: Path, pool: dict, life: int, steps: int, seed: str, src: str = "",
+                 keep: bool = True) -> tuple[dict, int, bool]:
+    """--exploiter-z life: the main exploiter's strategies for its life that began at version `life` -> (map, the run's
+    lives drawn, whether drawn now). `keep` (the learner's start): the saved map when it is that life's (a resume keeps
+    it); else, and at every restart, a new draw (seeded by the run and the life), saved as exploiter.z.json."""
+    path = Path(run_dir) / LIFE_Z_FILE
+    saved = load_life_z(path)
+    if keep and saved is not None and saved.get("life") == life and saved["map"]:
+        return saved["map"], int(saved.get("lives", 1)), False
+    lives = int(saved.get("lives", 0)) + 1 if saved is not None else 1
+    zmap = draw_life_z(pool, random.Random(f"{seed}/exploiter-z/{life}"), src)
+    save_life_z(path, zmap, life, lives, steps)
+    return zmap, lives, True
+
+
+def life_z_line(zmap: dict, life: int) -> str:
+    """The console's line for a new life's strategies."""
+    return (f"exploiter life from version {life}: its targets ({len(zmap)} matchups) "
+            + ", ".join(f"{k} {z_short(v)}" for k, v in zmap.items()))
 
 
 def save_exploiter_opt(xopt, run_dir: Path, version: int, since: int) -> None:
@@ -5052,12 +5650,22 @@ class LeagueExploiters:
     Files, run_dir/league-exploiters/<i>/: <version>.pt each version games play (publish, the newest 40), state.pt its
     weights and counts after every update (a resume's), adam.pt its moments with the run's checkpoints."""
 
-    def __init__(self, n: int, slot: FullGameNet, opt, start: dict, run_dir: Path, vocab: dict, updater=None):
+    def __init__(self, n: int, slot: FullGameNet, opt, start: dict, run_dir: Path, vocab: dict, updater=None,
+                 adam0: list | None = None):
         self.slot, self.opt, self.updater = slot, opt, updater
         self.start, self.run_dir, self.vocab = start, Path(run_dir), vocab
         self.params = list(slot.parameters())
-        self.nets = [{"state": _tensor_copy(start), "adam": None, "buf": [], "chunks": [], "version": 0, "since": 0,
-                      "age": 0, "life": 0, "stats": {}} for _ in range(n)]
+        # (--exploiter-adam saved: each life starts with the Adam state of the run's starting weights, adam_snapshot's
+        # list in the parameters' order; None: zeroed, the fresh-Adam damage the main exploiter had, fgself-244)
+        self.adam0 = adam0
+        self.nets = [{"state": _tensor_copy(start), "adam": self._fresh_adam(), "buf": [], "chunks": [], "version": 0,
+                      "since": 0, "age": 0, "life": 0, "stats": {}} for _ in range(n)]
+
+    def _fresh_adam(self) -> dict | None:
+        """A new life's moments: the start's (--exploiter-adam saved), else None (zeroed at swap_in)."""
+        if not self.adam0:
+            return None
+        return {k: _tensor_copy(st) for k, st in enumerate(self.adam0) if st}
 
     def dir(self, i: int) -> Path:
         d = self.run_dir / "league-exploiters" / str(i)
@@ -5137,7 +5745,7 @@ class LeagueExploiters:
         x = self.nets[i]
         for k, v in self.start.items():
             x["state"][k].copy_(v)
-        x["adam"], x["age"], x["since"], x["life"] = None, 0, 0, x["version"]
+        x["adam"], x["age"], x["since"], x["life"] = self._fresh_adam(), 0, 0, x["version"]
 
     def _model(self, i: int) -> dict:
         return {k: v.detach().cpu() for k, v in self.nets[i]["state"].items()}
@@ -5256,6 +5864,21 @@ def git_info() -> dict:
         return {}
 
 
+def value_bins_error(args) -> str | None:
+    """--value-bins' flags: what is wrong with them (main's ap.error), None when nothing is."""
+    if not args.value_bins:
+        return None
+    if args.value_bins < 2:
+        return f"--value-bins {args.value_bins}: 0 (a scalar value) or at least 2 bins"
+    if not args.value_max > args.value_min:
+        return f"--value-min {args.value_min} --value-max {args.value_max}: the span's top above its bottom"
+    if not args.value_sigma > 0 or not args.value_init_width > 0:
+        return "--value-sigma and --value-init-width: above 0"
+    if args.reward_parts:
+        return "--value-bins with --reward-parts: not supported (the exploiters' batches have no returns per part)"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", required=True)
@@ -5267,6 +5890,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--inputs", type=int, default=1, help="2: also each hero's abilities (level, ready, cooldown, "
                     "learnable) and items, what each building makes, and the time of day (features.set_inputs; older "
                     "checkpoints read them with zero weights)")
+    ap.add_argument("--inputs-summary", type=int, default=0, help="1 (with --inputs 2 or 3): 15 summary numbers more in "
+                    "the global vector after the clock, from what the player sees (features.View.summary): the enemy "
+                    "towers it knows, their hit points and those near the enemy's main hall; the enemy air seen in the "
+                    "last 60 s and its cost, its own units that hit air and their cost; its gold workers per worked mine "
+                    "(mean, max), its workers on gold, on lumber, idle and building, its gold and lumber gathered in the "
+                    "last 60 s (docs/proposals/loss-analysis-2026-11-28.md, item 3). A network loaded without them reads "
+                    "them with zero weights (model.adapt_config); 0: the global vector as before")
     ap.add_argument("--neutral", type=int, default=0, help="the neutral buildings' wares as orders (a tavern's heroes, "
                     "mercenaries, the goblin merchant's items: protocol.Buy) and the tavern heroes' skills and spells "
                     "(neutral.py: every network loaded grows to the extended vocabulary); 2: no mercenaries")
@@ -5371,6 +6001,16 @@ def main(argv: list[str] | None = None) -> int:
                     "minutes (times --lesson-time-scale), healthy heroes, 6+ army units and no enemy army near its halls: "
                     "the heroes and the army near them attack-move to the nearest camp they are 2x stronger than (0-2 "
                     "creeps a game, the AI 13-20); 2: the heroes only")
+    ap.add_argument("--hunt-press", type=float, default=0.0, help="--hunt-lesson: from this game second the lesson presses: "
+                    "an army of 4 and no enemy army unit seen for 45 s are enough (whatever it cleared, enemy buildings "
+                    "in view too), the whole army goes to the nearest enemy building it knows, else a mine not seen "
+                    "lately, else the enemy's start (0: the hunt lesson's own conditions, which met 8%% of the games "
+                    "between agents; a side far ahead called its army home again and again)")
+    ap.add_argument("--creep-lesson-cap", type=int, default=0, help="--creep-lesson: none for the rest of a game once the "
+                    "side has killed this many creeps (0: no cap: ~13 lessons a game, the army left for the camps whatever "
+                    "else went on, fgself-245)")
+    ap.add_argument("--creep-lesson-until", type=float, default=0.0, help="--creep-lesson: none after this many game "
+                    "seconds (times --lesson-time-scale; 0: all game)")
     ap.add_argument("--lesson-time-scale", type=float, default=0.0, help="audit 16's lessons' game times scaled (0: "
                     "teacher.pace, 0.5 on faster rules such as echofast2, else 1)")
     ap.add_argument("--hunt-lesson", type=int, default=0, help="1 (with --teach): the hunt lesson: no enemy building in "
@@ -5392,7 +6032,17 @@ def main(argv: list[str] | None = None) -> int:
                     "lesson spread the order to every unit). 0: no floor")
     ap.add_argument("--teach-floor-orders", default="attack,spells", help="the orders --teach-floor caps: attack (on a "
                     "unit), spells (the spell lesson's), halls (the expansion lesson's halls and haunted mine), army (the army lesson's "
-                    "anti-air and tier units' train orders), upgrades (the upgrade lesson's weapon and armor research)")
+                    "anti-air and tier units' train orders), upgrades (the upgrade lesson's weapon and armor research), moves (the "
+                    "attack-move's lessons, the creep lesson's: the place alone is taught, under --teach-floor-place; the order never), "
+                    "harvest (a harvest on a unit, the expansion lesson's workers: which mine alone is taught, under "
+                    "--teach-floor-pointer; the order never), workers (the races' workers' train orders and a move at a "
+                    "point on the teacher's own lessons: the early expansion lesson's worker for the new mine, an "
+                    "acolyte's walk to a mine it does not see; a target builder's labels of them are not capped)")
+    ap.add_argument("--teach-floor-place", type=float, default=0.0, help="--teach-floor-orders moves: the floor on an "
+                    "attack-move lesson's place, its point's chance given an attack-move (0: --teach-floor's)")
+    ap.add_argument("--teach-floor-pointer", type=float, default=0.0, help="--teach-floor-orders harvest: the floor on a "
+                    "harvest lesson's mine, its pointer's chance given the harvest order (0: --teach-floor-place's, else "
+                    "--teach-floor's)")
     ap.add_argument("--eval-handicap", default="", help="the handicap ladder: taxes on the policy's side in evaluation "
                     "games against the AI, e.g. 0.25,0.5 (it gathers that much less; a fixed yardstick with room above "
                     "the untaxed insane AI's ~0.95). Their rows: eval_key '<key> @-25%%', opponent '... (real, agent -25%%)'")
@@ -5445,6 +6095,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expand-lesson", type=float, default=0.0, help="the teacher's expansion lessons (--teach) in every "
                     "game, a target's or not, once the main gold mine holds less than this share of a full one (0: only a "
                     "target's due expansion; audit 15: on echofast2 the main ran dry at 12-13 minutes, unexpanded)")
+    ap.add_argument("--expand-lesson-from", type=float, default=0.0, help="S: in a game without a target the teacher's "
+                    "expansion lessons from game second S (a real game's; times the teacher's pace on faster rules), once "
+                    "the side has a living hero and 6 army units and no enemy army in sight near its halls, then for the "
+                    "rest of the game: the camp (the heroes and the army near them, when twice its strength), the hall, "
+                    "the workers sent there and trained for it (teacher.Teacher._early_camp, _early_workers, _early_train; "
+                    "scripts/expand_probe.py). 0: none. In a late start (its clock starts at 0) S less the state's "
+                    "minute. Meant with --teach-floor-orders halls,moves,harvest,workers")
+    ap.add_argument("--expand-lesson-share", type=float, default=1.0, help="--expand-lesson-from: the share of the "
+                    "sides without a target that get it (drawn a side a game)")
+    ap.add_argument("--expand-lesson-until", type=float, default=0.0, help="--expand-lesson-from: no camp or hall lesson, and "
+                    "nothing kept for the hall, after this game second (times the lessons' pace; a hall taken still gets "
+                    "its workers). 0: no limit (fgself-254 expanded at 15.7 minutes and lost to insane: the money came "
+                    "out of the army while the AI attacked, the income after the game was decided)")
+    ap.add_argument("--expand-lesson-reserve", type=int, default=0, help="--expand-lesson-from: while the hall is due "
+                    "(the natural free, its camp gone, no builder on its way) its cost is kept from the side's other "
+                    "paid orders, as a target's builder keeps its next item's (the view's reserve), for this many steps "
+                    "a game at most. The hall's lesson is given only when the policy could pay for it, and it banks "
+                    "nothing: 65 of 2,520 due steps (scripts/expand_probe.py). 0: nothing kept")
     ap.add_argument("--econ-masks", type=int, default=0, help="bit 1: mask a tech building's build order (features."
                     "ECON_TECH: a slaughterhouse, a sanctum, a workshop...) while a copy the player has is idle (making "
                     "nothing, under construction, or a worker on its way), and the worker's train order once the "
@@ -5458,7 +6126,33 @@ def main(argv: list[str] | None = None) -> int:
                     "Bit 64 (View.futile; audit 17): orders the game refuses: a harvest at full (or just refused) haunted "
                     "and entangled mines, Death Coil and Holy Light on targets they can't take, a burrowed crypt fiend's "
                     "or stone gargoyle's orders but its way back (by type), an item slot's use with no item there usable "
-                    "without a target (and sent as the item's use: the slot's order is refused)")
+                    "without a target (and sent as the item's use: the slot's order is refused). Bit 256 (features."
+                    "TREE_HARVEST): a peasant's, peon's, ghoul's or wisp's right-click on a tree sent as the harvest "
+                    "order: right-clicked, the game shows its current order as smart for its whole first trip, no "
+                    "harvester to the agent, and the policy moved it away and sent it back every step (undead's first "
+                    "ghoul in target games: scripts/ghoul_probe.py). Bit 512 (features.GOLD_CAP; the weakness analysis "
+                    "of 2026-11-28: human and orc stacked 7-12 workers on one mine): human's and orc's gold mines take "
+                    "5 gold workers (6 while one walks there from 1,000 or farther: teacher.SATURATED). A gold harvest "
+                    "or a worker's right-click on a full mine is not sent, the worker harvests the tree nearest the "
+                    "mine's hall instead (one chopping already: nothing); the harvest order class is masked while every "
+                    "mine a hall of the player's works is full; a worker the computer slot's engine sends to a full "
+                    "mine by itself (a new or idle one) goes to the trees too. Episode rows: gold_full_masked, "
+                    "gold_full_engine, gold_full_lumber, gold_full_steps. Bits 1024 and 2048 (herorules.py; the weakness "
+                    "analysis' hero-death records: 1.6 deaths a game, 53%% with a town portal unused, 38%% far from the "
+                    "army, a quarter of those to creeps), all races. 1024 (features.HERO_ESCAPE), a town portal escape: "
+                    "a hero holding a portal, below 35%% of its hit points and lower than 2 s before, in a fight it is "
+                    "losing (the strength, teacher._power, of the enemy and creep units it sees within 900 above 1.5 "
+                    "times its own side's there) with no hall of the player's within 1,200, reads the portal to its "
+                    "nearest finished hall, at most once in 30 s; it replaces the policy's order to the hero, whose "
+                    "orders then wait out the cast. 2048 (features.CAMP_MASK), no lone hero into a stronger camp: a "
+                    "hero's attack (attack-move, attack, a right-click on an enemy or a creep) within 600 of a creep "
+                    "camp's centre is not sent while the hero and the player's units within teacher.ESCORT are not "
+                    "teacher.CREEP_MARGIN times the camp's strength, or the hero has no army near and the camp is "
+                    "stronger than it (the camps: the map's creeps at the first look, then as the agent sees them). "
+                    "Episode rows: tp_escapes, tp_escapes_home (the hero by its hall after the cast), "
+                    "hero_camp_masked; a hero death within 30 s of an escape has escape_s. 4096 (with 1024; "
+                    "features.ESCAPE_LATE): the escape below 15%% of the hero's hit points instead of 35%% (the portal's "
+                    "cast makes the hero immune: it need only start before the death)")
     ap.add_argument("--order-masks", type=int, default=0, help="orders the game refuses, masked (ordermasks.py; bug "
                     "finder 10: fgself-225's refused orders). Bit 1: a unit-target spell's or ability's target only on "
                     "the entities its AbilityData targs1 lets it take (its side, the caster itself, a building, air or "
@@ -5467,7 +6161,15 @@ def main(argv: list[str] | None = None) -> int:
                     "state (immolation, mana shield on while on, off while off: --obs-full's buff events; the "
                     "robo-goblin's morph and its way back by form). Bit 4 (with --valid-mask): a skill learned only by "
                     "a hero type that has it (an unknown type, a hexed hero, a summoned clockwerk goblin had learned "
-                    "any). 0: none, as before")
+                    "any). Bit 8 (the agent's, not the network's): an attack-move or a move for a unit that reads that "
+                    "order already, to within 256 of the point its last one went to, is not sent (the game starts the "
+                    "unit's swing over at every new order: attack-moved every step a footman, an archer and a crypt "
+                    "fiend never hit, a death knight dealt 30%%; scripts/order_probe.py). Bit 16 (the agent's): a building aimed outside the "
+                    "map is not sent (the old point bins' top edge, 1,100 above Echo Isles: a third of the ziggurats, "
+                    "refused after taking their cost from the step's budget). Bit 32 (the agent's): a building's cancel "
+                    "within 10 steps of a train, research or tier of its the game took is not sent (the policy's train/"
+                    "cancel loops: a crypt fiend trained and cancelled 305 times in one game, a hall's first worker 26). "
+                    "0: none, as before")
     ap.add_argument("--z-workers", type=int, default=0, help="with --z-build: the builder also orders (taught: labels) "
                     "the race's worker at an idle hall while the side has fewer than its target's workers (its start's "
                     "plus the strategy's trained ones, \"n\"; at most features.worker_cap for its mines), after the due "
@@ -5629,7 +6331,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exploiter-reset", type=float, default=0.7,
                     help="the exploiter's score against the learner (its last 50 games) at which its weights join the "
                          "league and it starts over from the run's starting weights")
+    ap.add_argument("--exploiter-adam", choices=("fresh", "saved"), default="fresh", help="the exploiter's Adam state when "
+                    "it starts over: fresh (zeroed), or saved: the one the run's starting weights were saved with (zeroed, "
+                    "it fell to 0.39-0.40 against the learner in every life of fgself-244)")
     ap.add_argument("--exploiter-timeout", type=int, default=300, help="updates after which it starts over anyway")
+    ap.add_argument("--exploiter-z", choices=("off", "life"), default="off",
+                    help="life (ROA-Star's conditioned exploiters; needs --exploiter-share and --z-pool): at each of "
+                         "its lives' starts the main exploiter draws one strategy per matchup (16, winners first, "
+                         "--z-src) and plays every game of that life toward it as its target (its own of the "
+                         "matchup, as the learner's targets are built: modes, --z-time-scale); a resume keeps the "
+                         "life's (exploiter.z.json). Its snapshots that join the league keep theirs "
+                         "(checkpoints/exploiter-<steps>.z.json): every game against them gives their side those "
+                         "targets. Episode rows: opp_z, opp_z_miss. off: none")
+    ap.add_argument("--exploiter-reset-to", choices=("start", "main"), default="start",
+                    help="where a new main exploiter life starts (its launch and each restart): start, the run's "
+                         "starting weights (with --exploiter-adam's Adam state); main, the main network's latest "
+                         "weights and its Adam state (ROA-Star's exploitative exploiters)")
     ap.add_argument("--exploiter-publish", type=int, default=8,
                     help="the exploiter's updates between the versions new games play (and at a restart): a version a "
                          "game is each another network for the inference loop to run; one every update (~18 s) "
@@ -5682,6 +6399,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--curriculum-delay", type=float, default=120.0,
                     help="the knob at level 1: the AI's late start (seconds; modes hp and delay) or the share of "
                          "its income taken (mode tax, e.g. 0.9)")
+    ap.add_argument("--curriculum-below", default="ai", choices=("ai", "learner"), help="mode tax, a level below 0 (--curriculum-floor): "
+                    "ai: a bonus to the AI's income (fgself-85: the insane AI with 90%% more still lost ~85%%: the rush wins "
+                    "before income matters); learner: the learner's income taxed by -level x --curriculum-delay, as the "
+                    "evaluation's handicap rungs (at -25%% the best policies win ~0.5 and lose the long games they reach)")
     ap.add_argument("--curriculum-floor", type=float, default=0.0,
                     help="mode tax: the lowest level; below 0 the tax becomes a bonus to the AI's income (its share "
                          "the level times --curriculum-delay), so a learner that keeps winning meets a richer AI")
@@ -5743,6 +6464,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
+    ap.add_argument("--value-bins", type=int, default=0, help="HL-Gauss (Farebrother et al. 2024, 'Stop Regressing'): the "
+                    "value head's K logits over K bins uniform on [--value-min, --value-max], trained by cross-entropy on "
+                    "the return's Gaussian-smoothed histogram; the value the actors' GAE, UPGO and the statistics read is "
+                    "its expectation (0: the scalar value and its squared error, as before). A scalar policy's head is "
+                    "converted at the start (model.bin_value: its expected value the old one, state by state); a network "
+                    "with bins keeps them. Not with --reward-parts")
+    ap.add_argument("--value-min", type=float, default=VALUE_MIN, help="--value-bins: the bins' span, the returns' "
+                    "units; returns outside are clipped (train.jsonl's value/clipped). A return is about gamma^(T-t) * "
+                    "outcome - shaping * phi_t: fgself-267/268's ended within -5.2..+4.9 at --shaping 0.5")
+    ap.add_argument("--value-max", type=float, default=VALUE_MAX, help="--value-bins: the bins' span's top")
+    ap.add_argument("--value-sigma", type=float, default=VALUE_SIGMA, help="--value-bins: the target Gaussian's width, in "
+                    "bin widths")
+    ap.add_argument("--value-init-width", type=float, default=VALUE_INIT_WIDTH, help="--value-bins on a scalar head: "
+                    "the first histograms' width (the returns' units), Gaussians around the old value; the cross-entropy "
+                    "then pulls on the trunk as the squared error did times 1 / width^2 (--vf-coef 0.5 * width^2: as before)")
     ap.add_argument("--ent-coef", type=float, default=0.0)
     ap.add_argument("--ref-kl", type=float, default=0.05, help="the KL term towards the initial (cloned) policy")
     ap.add_argument("--ref2", type=Path, default=None, help="a second KL anchor beside --init (a checkpoint of the run's "
@@ -5750,6 +6486,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ref2-kl", type=float, default=0.0, help="--ref2's KL term's weight (0: none)")
     ap.add_argument("--ref2-kl-mode", default="forward-acting", choices=["reverse", "forward", "forward-all", "forward-acting"],
                     help="--ref2's term's direction and heads, as --ref-kl-mode")
+    ap.add_argument("--ref-kl-units", default="all", choices=["all", "macro"], help="the units the anchor's KL term "
+                    "takes: all, or macro (workers and buildings only: the army and the heroes free of the anchor; the "
+                    "anchor probe found 73%% of the term on them and the anchor's known value on production)")
     ap.add_argument("--ref-kl-mode", default="reverse", choices=["reverse", "forward", "forward-all", "forward-acting"],
                     help="that term's direction and heads (model.anchor_kl): reverse KL over the orders (as before), "
                          "forward KL over the orders (AlphaStar's direction: rare orders keep their weight), "
@@ -5846,6 +6585,17 @@ def main(argv: list[str] | None = None) -> int:
                                                                   "side by side, a CUDA stream each")
     ap.add_argument("--infer-past-slots", type=int, default=4, help="past snapshots a round runs side by side "
                                                                      "(a network copy each)")
+    ap.add_argument("--update-label-rows", type=int, default=0, help="the CUDA-graph update runs the labels' target heads "
+                    "(distill_loss: the pointer, x and y given the teacher's orders) on a minibatch's labelled steps alone "
+                    "when at most this many of its steps have labels (else on all, as before): the same losses in another "
+                    "summation order; ~1%% of steps carry labels, the heads ran on all 256 rows (~5%% of an update's FLOPs). "
+                    "0: off")
+    ap.add_argument("--infer-past-stack", type=int, default=0, help="with --infer-native: each architecture's past "
+                    "snapshots in this many stacked slots, a round's calls of them ONE call (paststack.py: the slots' "
+                    "weights stacked, torch.func.vmap; ~85%% of the calls were past snapshots' at ~1.5 rows each); 0: "
+                    "--infer-past-slots' network copies, a call each, as before")
+    ap.add_argument("--infer-past-stack-rows", default="", help="--infer-past-stack: the rows per slot its calls pad to "
+                    "(each slot's rows; more in a round: several calls); empty: 1,2,4")
     ap.add_argument("--infer-past-period-ms", type=float, default=0.0, help="a past snapshot's calls at most this often per "
                     "network, so that its rows batch up (a game against one waits at most this much longer, the current "
                     "network's calls keep every round; 0: every round)")
@@ -5895,6 +6645,10 @@ def main(argv: list[str] | None = None) -> int:
                     "this share of the way to the policy's (an anchor from --init that follows slowly: a half-life of "
                     "ln 2 / this updates, 0.000115 ~6,000; EmaAnchor). Saved with each checkpoint (<steps>.ref) and taken "
                     "up again on a resume; a fork (a new run) starts it from --init again. 0: the anchor stays --init")
+    ap.add_argument("--act-ema", type=float, default=0.0, help="the games play an exponential moving average of the "
+                    "weights with this half-life in agent steps (ActEma; e.g. 3500000, about the 17-27M average's mean "
+                    "age), not the raw weights: the behaviour policy of PPO's ratio and GAE, the self-play opponent and "
+                    "the league's snapshots are the average's. Saved as averaged/ema-<steps>.pt with each checkpoint. 0: off")
     ap.add_argument("--worker-cap", type=int, default=0, help="the shaping's material counts a player's workers only as "
                     "much as this many (0: all; trace.material)")
     ap.add_argument("--shaping-anneal", type=int, default=0, help="updates over which the shaping's weight falls to 0 "
@@ -5920,11 +6674,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--note", default="", help="the run's notes (notes.md); with --resume, why it was restarted (the "
                                                 "restart's marker on the dashboard's charts)")
     args = ap.parse_args(argv)
+    global REF_KL_UNITS
+    REF_KL_UNITS = args.ref_kl_units  # (--ref-kl-units: anchor_units, both update paths)
     global TEACH_POINT
     TEACH_POINT = float(args.teach_point)  # (--teach-point: distill_loss)
     if exploiter_launch_share(args.exploiter_share, args.league_exploiters, args.league_exploiter_share) >= 1.0:
         ap.error("--exploiter-share plus --league-exploiters x --league-exploiter-share must stay below 1 (the "
                  "agents' and the built-in AI's launches get what is left)")
+    if args.exploiter_z == "life" and not (args.exploiter_share > 0 and args.z_pool):
+        ap.error("--exploiter-z life needs --exploiter-share above 0 and --z-pool")
+    if args.exploiter_reset_to == "main" and not args.exploiter_share > 0:
+        ap.error("--exploiter-reset-to main needs --exploiter-share above 0 (the main exploiter's lives)")
     if args.opd_share > 0 and args.opd_difficulty == "insane":
         ap.error("--opd-difficulty insane doubles the learner's income (agent_difficulty)")
     if "late" in args.scenarios.split(",") and not args.late_states:
@@ -5953,12 +6713,17 @@ def main(argv: list[str] | None = None) -> int:
               + ("; WARNING: no late start until a listed file has some" if not sum(got.values()) else ""), flush=True)
     if args.learner_intake and not args.update_pause_ms > 0:
         ap.error("--learner-intake reads the actors' queue in the update's pauses: --update-pause-ms above 0")
+    if value_bins_error(args):
+        ap.error(value_bins_error(args))
     fx.ACTIVE_F = args.features  # (the cloning loss's data workers fork from here: they inherit it)
     os.environ["WARCRAFTSIM_FEATURES"] = str(args.features)  # (and processes started anew: actors, videos)
     if args.valid_mask and args.inputs < 2:
         raise SystemExit("--valid-mask reads the hero features: --inputs 2")
     fx.set_inputs(args.inputs, args.opsd_share > 0 or args.opsd_coef > 0)  # (before any network is loaded: model.load
     # gives older ones the new inputs; --opsd-*: the privileged channels)
+    if args.inputs_summary and args.inputs < 2:
+        ap.error("--inputs-summary puts its numbers after the clock: --inputs 2 or 3")
+    fx.set_inputs_summary(args.inputs_summary)  # (before any network is loaded: model.adapt_config gives them zero weights)
     fx.set_masks(args.tech_mask, args.valid_mask)
     fx.set_neutral(args.neutral)
     fx.set_macros(args.macros)
@@ -5997,6 +6762,9 @@ def main(argv: list[str] | None = None) -> int:
         from ..data.mapbuild import stock_map_path    # and point targets (features.set_geometry; the actors
         fx.set_geometry(*fx.map_geometry(stock_map_path(args.map)))  # inherit it through the environment)
         print(f"map frame: starts {fx.STARTS}, point bins over +-{fx.BIN_RANGE:g} ({fx.BINS})", flush=True)
+        if args.order_masks & fx.EDGE_ORDERS:  # (--order-masks bit 16: buildings aimed outside the map are not sent)
+            fx.set_bounds(fx.map_bounds(stock_map_path(args.map)))
+            print(f"map bounds: {fx.MAP_BOUNDS} (buildings aimed more than {fx.EDGE_MARGIN:g} outside: not sent)", flush=True)
     map_pool = None
     if args.map_pool:  # (--map-pool: checked here, drawn by each launch, game_loop)
         from . import mapframe
@@ -6082,6 +6850,41 @@ def main(argv: list[str] | None = None) -> int:
         TEACH_FLOOR = (floor_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g)).to(device),
                        math.log(args.teach_floor))
         print(f"--teach-floor {args.teach_floor}: {int(TEACH_FLOOR[0].sum())} order classes' labels capped", flush=True)
+    global TEACH_FLOOR_LESSONS
+    TEACH_FLOOR_LESSONS = None
+    if args.teach_floor > 0:  # (--teach-floor-orders workers: floored on the teacher's own lessons only)
+        lm = floor_lesson_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g))
+        if lm is not None:
+            TEACH_FLOOR_LESSONS = (lm.to(device), math.log(args.teach_floor))
+            print(f"--teach-floor-orders workers: the teacher's lessons of {int(lm.sum())} train orders capped at "
+                  f"{args.teach_floor}", flush=True)
+    global TEACH_FLOOR_PLACE
+    TEACH_FLOOR_PLACE = None
+    if args.teach_floor > 0 or args.teach_floor_place > 0:  # (--teach-floor-orders moves: the attack-move's lessons
+        # floored with their place; with --teach-floor-place alone too: at --teach-floor 0 it had been ignored and the
+        # attack-move's lessons pushed without a limit, as before the flag; no run had that pair; bug finder 11)
+        pm = floor_place_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g))
+        if pm is not None:
+            place = args.teach_floor_place or args.teach_floor
+            TEACH_FLOOR_PLACE = (pm.to(device), math.log(place))
+            print(f"--teach-floor-orders moves: the attack-move's lessons teach their place alone, under {place}", flush=True)
+    global TEACH_FLOOR_POINTER
+    TEACH_FLOOR_POINTER = None
+    if args.teach_floor > 0 or args.teach_floor_place > 0 or args.teach_floor_pointer > 0:  # (--teach-floor-orders harvest)
+        hm = floor_pointer_classes(vocab, tuple(g for g in args.teach_floor_orders.split(",") if g))
+        if hm is not None:
+            pointer = args.teach_floor_pointer or args.teach_floor_place or args.teach_floor
+            TEACH_FLOOR_POINTER = (hm.to(device), math.log(pointer))
+            print(f"--teach-floor-orders harvest: a harvest lesson teaches its mine alone, under {pointer}", flush=True)
+    if args.resume:  # (a resumed grown network: its own shapes)
+        cks = sorted((run_dir / "checkpoints").glob("[0-9]*.pt"))
+        src = args.resume_weights if args.resume_weights else (cks[-1] if cks else None)
+        if src is not None:
+            cfg_saved = torch.load(src, map_location="cpu", weights_only=False).get("config")
+            if cfg_saved is not None and arch_key(cfg_saved) != arch_key(net.config):  # (fgself-260, 10 layers: the
+                net, _ = load(src, device, None if args.memory < 0 else bool(args.memory),  # resume built --init's 5
+                              vocab=vocab if fx.NEUTRAL else None)  # and failed on the checkpoint's layers 5-9)
+                print(f"resume: the network's shapes from {Path(src).name} (not --init's)", flush=True)
     if args.start_weights and not args.resume:  # a new run from another run's checkpoint (--init stays the anchor)
         start, _ = load(args.start_weights, device, None if args.memory < 0 else bool(args.memory), vocab=vocab if fx.NEUTRAL else None)
         if arch_key(start.config) != arch_key(net.config):  # a grown network (scripts/grow_model.py): its own
@@ -6122,9 +6925,31 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--ref-ema moves the KL anchor: it needs --ref-kl above 0, and not --ref-update")
     if args.z_pool and not fx.ZDIM:
         raise SystemExit("--z-pool needs a network with a strategy block: scripts/grow_strategy.py")
+    if net.vbins and not args.value_bins:  # (a fork of a run with --value-bins, or its resume: its histograms, as before)
+        args.value_bins, args.value_min, args.value_max, args.value_sigma = (
+            net.vbins, net.config["vmin"], net.config["vmax"], net.config["vsigma"])
+    if args.value_bins and args.reward_parts:  # (the exploiters' batches have no returns per part to fit histograms to)
+        raise SystemExit("--value-bins with --reward-parts: not supported")
     if args.reward_parts:  # (a value per reward: the old value is the first, the others start at zero)
         from .model import split_value
         net = split_value(net, len(PART_NAMES))
+    if args.value_bins:  # (HL-Gauss: model.bin_value; the anchor's value head is never read, it stays as it is)
+        from .model import bin_value
+        was = bool(net.vbins)
+        try:
+            net = bin_value(net, args.value_bins, args.value_min, args.value_max, args.value_sigma, args.value_init_width)
+        except ValueError as e:
+            raise SystemExit(f"--value-bins: {e}") from e
+        if args.ref_update > 0 and ref is not None and arch_key(ref.config) != arch_key(net.config):
+            raise SystemExit("--ref-update copies the policy into the anchor: with --value-bins it needs --init with "
+                             "the same value bins")
+        print(f"--value-bins {net.vbins}: HL-Gauss over [{net.config['vmin']}, {net.config['vmax']}], sigma "
+              f"{net.value_sigma:.4f} ({net.config['vsigma']} bins)" + ("" if was else
+              f"; the scalar value's head converted (Gaussians of width {args.value_init_width} around its value)"),
+              flush=True)
+        if min(-net.config["vmin"], net.config["vmax"]) < 1 + 10 * args.shaping:
+            print(f"note: --shaping {args.shaping}: returns may reach +-{1 + 10 * args.shaping:g} (material leads of ~10 "
+                  f"x --shaping-scale), past the bins' span", flush=True)
     if not args.fine_points and net.fine:  # (a fork of a run with --fine-points: its policy's sub-cells, as before)
         args.fine_points = net.fine
     if args.fine_points > 1:  # --fine-points: the policy's fine head (model.grow_fine: a prior at first); the anchor
@@ -6141,6 +6966,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.update_grad_fuse and not (graphed and args.update_fuse):
         raise SystemExit("--update-grad-fuse is GraphedUpdate's, and needs --update-fuse (eager it would be slower)")
     update_widths(args.update_widths)  # (a mistake in them stops the run here)
+    if args.update_label_rows < 0:
+        raise SystemExit("--update-label-rows: a number of steps (0: off)")
+    if args.infer_past_stack:  # (the stacks are the C++ loop's: NativeServer)
+        if args.infer_past_stack < 0 or not (args.central_inference and args.infer_native):
+            raise SystemExit("--infer-past-stack: a number of slots, with --central-inference 1 --infer-native 1")
+        from .paststack import stack_rows
+        stack_rows(args.infer_past_stack_rows, 16)
     infer_rows(args.infer_rows, 64)  # (likewise: before the games start)
     # (--adam-fused: one kernel for all the weights where the foreach path launches one per operation; it reads the step
     # count on the GPU and takes the addresses by value, so a CUDA graph replays it: ATen/native/cuda/fused_adam_utils.cuh)
@@ -6309,7 +7141,13 @@ def main(argv: list[str] | None = None) -> int:
         league.past.insert(0, Member(name, path=str(path), steps=0))
         print(f"league: {name} added for good", flush=True)
     league.write()
-    publish(net, resumed["update"] if resumed else 0, run_dir)
+    act = None  # --act-ema: the average the games play (from the start's weights; a resume's as it was saved)
+    if args.act_ema > 0:
+        act = ActEma(net, args.act_ema)
+        got = act.resume(run_dir, resumed.get("checkpoint") if resumed else None)
+        print(f"--act-ema: the games play a moving average of the weights (half-life {args.act_ema:,.0f} agent steps), "
+              f"{'from ' + str(got) if got else 'from the weights'}", flush=True)
+    publish(act.act if act is not None else net, resumed["update"] if resumed else 0, run_dir)
     # --obs-fade / --memory-fade: only for a network that has never seen the new entities. A fork of a run that faded them in
     # (its start weights' bias near 0) had them hidden again from its update 0 for the fade's length (every fork of
     # fgself-197 spent ~600 updates nearly blind to corpses, items and area spells; 2026-11-10)
@@ -6326,6 +7164,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.obs_fade > 0 and net.config.get("obsfull") and not obs_fade_on:
         print("--obs-fade: the start network already sees the new entity kinds (its bias ~0): no fade", flush=True)
     x_update = x_since = 0  # the exploiter's updates (its weights' version), and since its last restart
+    x_adam0 = None  # (--exploiter-adam saved: the Adam state its starting weights were saved with, adam_snapshot)
     if x_init is not None and resumed is not None:  # (the exploiters' restarts from the run's starting weights: on a
         got = run_start_state(run_dir, net, device)    # resume `net` held --init's when x_init was taken, and the
         if got is not None:                            # exploiter had started over from the anchor's, fgself-100's
@@ -6341,15 +7180,54 @@ def main(argv: list[str] | None = None) -> int:
             x_update, x_since = xck["version"], xck.get("since", 0)
             if load_exploiter_opt(xopt, run_dir, x_update, x_since, device, args.lr):
                 print(f"the exploiter's Adam state from exploiter.adam (version {x_update})", flush=True)
+    if args.exploiter_adam == "saved" and x_init is not None:  # (the start's Adam state: the exploiters' at each of
+        # their starts, the main exploiter's and the league exploiters'. Under `xnet` alone it was read only with
+        # --exploiter-share: --league-exploiters without it had zeroed moments every life, silently; bug finder 12)
+        kept = run_dir / "exploiter.start.adam"  # (the start's, kept for the resumes: the checkpoints' .adam files go)
+        holder = xnet if xnet is not None else net  # (the same shapes: only the optimizer's state is read)
+        tmp = torch.optim.Adam(holder.parameters(), lr=args.lr, eps=1e-5, capturable=graphed, **adam_kw)
+        got = False
+        if resumed is None:
+            src = args.start_weights
+            got = (src is not None and Path(src).with_suffix(".adam").exists()
+                   and load_optimizer(tmp, src, device, args.lr, holder))
+            if got:
+                torch.save(tmp.state_dict(), kept)
+        elif kept.exists():
+            flags = [(g.get("capturable", False), g.get("fused")) for g in tmp.param_groups]
+            tmp.load_state_dict(torch.load(kept, map_location=device, weights_only=False))
+            for g, (c, f) in zip(tmp.param_groups, flags):
+                g["lr"], g["capturable"], g["fused"] = args.lr, c, f
+            got = True
+        if got:
+            x_adam0 = adam_snapshot(tmp)
+            if xnet is not None and x_since == 0:  # (a new life: from them; one resumed went on with exploiter.adam)
+                xopt.load_state_dict(tmp.state_dict())
+            print("--exploiter-adam saved: the exploiters start over with the Adam state of the run's starting "
+                  "weights", flush=True)
+        else:
+            print("--exploiter-adam saved: no Adam state with the run's starting weights: a fresh one", flush=True)
+        del tmp
+    if xnet is not None and args.exploiter_reset_to == "main" and x_since == 0:  # (a new life, at the launch or an
+        exploiter_from_main(xnet, xopt, net, opt)  # exploiter new at this resume: the main's weights and Adam state)
+        print("--exploiter-reset-to main: the exploiter's life starts from the main's weights and Adam state", flush=True)
+    if xnet is not None:
         publish(xnet, x_update, run_dir, "exploiter.pt", since=x_since)  # (its "since" kept: a second resume reads it)
         league.exploiter_path = publish_exploiter(xnet, x_update, run_dir, vocab)
         league.exploiter_life = x_update - x_since
+        if args.exploiter_z == "life":  # (its life's strategies: a resume keeps the life's, else a new draw)
+            league.exploiter_z, league.exploiter_z_lives, drawn = start_life_z(
+                run_dir, strategy_pool({"z_pool": str(args.z_pool), **({"z_shop": args.z_shop} if args.z_shop else {})}),
+                league.exploiter_life, resumed["steps"] if resumed else 0, f"{args.seed}/{args.name}", args.z_src)
+            print(("" if drawn else "(kept) ") + life_z_line(league.exploiter_z, league.exploiter_life), flush=True)
         league.write()  # (the spec names it before any game starts, the remote machines' too)
     lxs = None  # --league-exploiters: their networks, trained in turn in one slot (LeagueExploiters)
     if args.league_exploiters > 0:  # (not `slot`: the run's own, claim_slot's, goes to the actors)
         lx_net = copy.deepcopy(net)
         lx_opt = torch.optim.Adam(lx_net.parameters(), lr=args.lr, eps=1e-5, capturable=graphed, **adam_kw)
-        lxs = LeagueExploiters(args.league_exploiters, lx_net, lx_opt, x_init, run_dir, vocab)
+        lxs = LeagueExploiters(args.league_exploiters, lx_net, lx_opt, x_init, run_dir, vocab, adam0=x_adam0)
+        if x_adam0 is not None:
+            print("--exploiter-adam saved: the league exploiters start each life with the starting weights' Adam state", flush=True)
         for li, lxn in enumerate(lxs.nets):
             if resumed is not None and lxs.load(li, device):
                 print(f"league exploiter {li}: version {lxn['version']} ({lxn['since']} updates since it joined, "
@@ -6372,12 +7250,12 @@ def main(argv: list[str] | None = None) -> int:
            "actors": args.actors, "values": unit_values(), "shaping": args.shaping, "shaping_scale": args.shaping_scale,
            "shaping_decay": args.shaping_decay,
            "tie_break": args.tie_break, "tie_value": args.tie_value, "compile": bool(args.compile), "native_obs": bool(args.native_obs),
-           "real_share": args.real_share, "real_map": args.real_map, "infer_batch": 64, "infer_streams": args.infer_streams, "infer_pipeline": args.infer_pipeline,
+           "real_share": args.real_share, "curriculum_below": args.curriculum_below, "real_map": args.real_map, "infer_batch": 64, "infer_streams": args.infer_streams, "infer_pipeline": args.infer_pipeline,
            "infer_fuse": args.infer_fuse, "game_cuts": args.game_cuts, "shared_noise": args.shared_noise,
            "unit_credit": args.unit_credit, "unit_gamma": args.unit_gamma, "upgo": args.upgo,
            "hero_level_value": args.hero_level_value,
            "features": args.features, "eval_checkpoints": [str(c) for c in args.eval_checkpoints or []],
-           "inputs": args.inputs, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "hero_xp_value": args.hero_xp_value, "eval_replay_every": args.eval_replay_every, "building_hp_value": args.building_hp_value, "unit_hp_value": args.unit_hp_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
+           "inputs": args.inputs, "inputs_summary": args.inputs_summary, "tech_mask": args.tech_mask, "valid_mask": args.valid_mask, "neutral": args.neutral, "macros": args.macros, "spells": args.spells, "shop_items": args.shop_items, "full_vocab": args.full_vocab, "obs_full": args.obs_full, "fine_points": args.fine_points, "macros_off": args.macros_off, "econ_masks": args.econ_masks, "order_masks": args.order_masks, "value_tax": args.value_tax, "expand_lesson": args.expand_lesson, "expand_lesson_from": args.expand_lesson_from, "expand_lesson_share": args.expand_lesson_share, "expand_lesson_reserve": args.expand_lesson_reserve, "expand_lesson_until": args.expand_lesson_until, "saturation_lesson": args.saturation_lesson, "z_decided": args.z_decided, "burrow_lesson": args.burrow_lesson, "militia_lesson": args.militia_lesson, "army_lesson": args.army_lesson, "upgrade_lesson": args.upgrade_lesson, "creep_lesson": args.creep_lesson, "creep_lesson_cap": args.creep_lesson_cap, "creep_lesson_until": args.creep_lesson_until, "hunt_press": args.hunt_press, "hunt_lesson": args.hunt_lesson, "spell_lesson": args.spell_lesson, "attack_lesson": args.attack_lesson, "first_hero_weights": args.first_hero_weights, "worker_value": args.worker_value, "hero_xp_value": args.hero_xp_value, "eval_replay_every": args.eval_replay_every, "building_hp_value": args.building_hp_value, "unit_hp_value": args.unit_hp_value, "lesson_time_scale": args.lesson_time_scale, "revive_lesson": args.revive_lesson, "eval_human": args.eval_human, "teach": args.teach, "privileged": args.opsd_share > 0 or args.opsd_coef > 0,
            "opsd_share": args.opsd_share, "opsd_coef": args.opsd_coef,
            "scenarios": [x for x in args.scenarios.split(",") if x], "scenario_share": args.scenario_share,
            "late_capture": args.late_capture, "late_minutes": [float(x) for x in args.late_minutes.split(",")], "late_from": args.late_from, "research_value": args.research_value, "real_agents": args.real_agents,
@@ -6386,11 +7264,12 @@ def main(argv: list[str] | None = None) -> int:
            "late_states": [x for x in args.late_states.split(",") if x], "late_z": args.late_z,
            "eval_ai": [d for d in args.eval_ai.split(",") if d],
            "eval_handicap": handicap_levels(args.eval_handicap), "eval_handicap_share": args.eval_handicap_share,
-           "map_geometry": [fx.STARTS, fx.BIN_RANGE],
+           "map_geometry": [fx.STARTS, fx.BIN_RANGE], "map_bounds": list(fx.MAP_BOUNDS) if fx.MAP_BOUNDS else None,
            "infer_entities": [int(x) for x in args.infer_entities.split(",")],
            "infer_past_entities": [int(x) for x in args.infer_past_entities.split(",")],
            "infer_rows": list(infer_rows(args.infer_rows, 64)), "infer_precision": args.infer_precision,
            "infer_past_slots": args.infer_past_slots, "infer_past_period": args.infer_past_period_ms / 1000.0,
+           "infer_past_stack": args.infer_past_stack, "infer_past_stack_rows": args.infer_past_stack_rows,
            "game_nice": args.game_nice, "pairs": args.pairs,
            "exploiter_share": args.exploiter_share, "float_penalty": args.float_penalty,
            "infer_period": args.infer_period_ms / 1000.0,
@@ -6546,21 +7425,34 @@ def main(argv: list[str] | None = None) -> int:
                 path = run_dir / "checkpoints" / f"exploiter-{agent_steps:016d}.pt"
                 torch.save({"model": xnet.state_dict(), "config": xnet.config, "vocab": vocab, "agent_steps": agent_steps,
                             "update": x_update}, path)
-                league.add_snapshot(path, agent_steps, name=f"exploiter:{agent_steps}")
+                # (--exploiter-z life: it keeps its life's strategies in the league, the file beside its checkpoint)
+                zp = (save_life_z(path.with_suffix(".z.json"), league.exploiter_z, league.exploiter_life,
+                                  league.exploiter_z_lives, agent_steps) if league.exploiter_z else None)
+                league.add_snapshot(path, agent_steps, name=f"exploiter:{agent_steps}", z_path=zp,
+                                    z_map=league.exploiter_z)
             print(f"exploiter restarts after {x_since} updates (its score against the learner: "
                   f"{'-' if score is None else f'{score:.2f}'})", flush=True)
-            xnet.load_state_dict(x_init)  # (in place: the graphs keep their weights' addresses)
-            if x_updater is not None:  # (Adam's state zeroed in place, alike: a fresh optimizer)
-                for st in xopt.state.values():
-                    for v in st.values():
-                        if isinstance(v, torch.Tensor):
-                            v.zero_()
+            if args.exploiter_reset_to == "main":  # (the main's latest weights and Adam state, in place)
+                exploiter_from_main(xnet, xopt, net, opt)
             else:
-                xopt = torch.optim.Adam(xnet.parameters(), lr=args.lr, eps=1e-5)
+                xnet.load_state_dict(x_init)  # (in place: the graphs keep their weights' addresses)
+                if x_adam0 is not None:  # (--exploiter-adam saved: the start's Adam state, in place)
+                    adam_restore(xopt, x_adam0)
+                elif x_updater is not None:  # (Adam's state zeroed in place, alike: a fresh optimizer)
+                    for st in xopt.state.values():
+                        for v in st.values():
+                            if isinstance(v, torch.Tensor):
+                                v.zero_()
+                else:
+                    xopt = torch.optim.Adam(xnet.parameters(), lr=args.lr, eps=1e-5)
             xm.recent = []
             league.exploiter_resets += 1
             x_since = 0
             league.exploiter_life = x_update  # (its first version, published below)
+            if args.exploiter_z == "life":  # (a new life: new strategies, in the spec with its first version below)
+                league.exploiter_z, league.exploiter_z_lives, _ = start_life_z(
+                    run_dir, strategy_pool(cfg), x_update, agent_steps, f"{args.seed}/{args.name}", args.z_src, keep=False)
+                print(life_z_line(league.exploiter_z, x_update), flush=True)
         torch.save({"model": {k: v.detach().cpu() for k, v in xnet.state_dict().items()}, "config": xnet.config,
                     "version": x_update, "since": x_since}, run_dir / "exploiter.pt.tmp")
         (run_dir / "exploiter.pt.tmp").replace(run_dir / "exploiter.pt")
@@ -6680,17 +7572,23 @@ def main(argv: list[str] | None = None) -> int:
             stats.update(part_stats)
             if net.config.get("ghost"):
                 stats["memory/ghost_bias"] = float(net.ghost_bias)
+            if act is not None:  # --act-ema: the average a step towards the updated weights, then the games get it
+                stats["act_ema/tau"] = act.step(len(steps))
+                stats["act_ema/distance"] = act.distance()
             update += 1
             agent_steps += len(steps)
-            publish(net, update, run_dir)
+            publish(act.act if act is not None else net, update, run_dir)
             if native is not None:
                 native.loop.learner_busy = 0
             if update % args.snapshot_every == 0:
                 path = run_dir / "checkpoints" / f"{agent_steps:016d}.pt"
                 save_checkpoint(path, net, opt, vocab, agent_steps, update, ema=ema)
-                league.add_snapshot(path, agent_steps)
+                # (--act-ema: the league's snapshot is the average the games played, not the raw weights)
+                league.add_snapshot(act.save(run_dir, vocab, agent_steps, update) if act is not None else path, agent_steps)
             elif update % args.checkpoint_every == 0:
                 save_checkpoint(run_dir / "checkpoints" / f"{agent_steps:016d}.pt", net, opt, vocab, agent_steps, update, ema=ema)
+                if act is not None:
+                    act.save(run_dir, vocab, agent_steps, update)
             if xopt is not None and (update % args.snapshot_every == 0 or update % args.checkpoint_every == 0):
                 save_exploiter_opt(xopt, run_dir, x_update, x_since)  # (a resume's exploiter goes on with its moments)
             if lxs is not None and (update % args.snapshot_every == 0 or update % args.checkpoint_every == 0):
@@ -6705,6 +7603,9 @@ def main(argv: list[str] | None = None) -> int:
             if x_stats:  # the exploiter's last update
                 stats.update({f"exploiter/{k.split('/')[-1]}": v for k, v in x_stats.items()})
                 stats["exploiter/updates"] = x_update
+            if league.exploiter_z is not None:  # (--exploiter-z life: the lives drawn so far, the current one's map)
+                stats["exploiter/z_life"] = league.exploiter_z_lives
+                stats["exploiter/z_matchups"] = len(league.exploiter_z)
             for li, lxn in enumerate(lxs.nets if lxs is not None else ()):  # (--league-exploiters: each one's last update)
                 stats.update({f"lexploiter{li}/{k.split('/')[-1]}": v for k, v in lxn["stats"].items()})
                 stats[f"lexploiter{li}/updates"] = lxn["version"]
@@ -6730,6 +7631,8 @@ def main(argv: list[str] | None = None) -> int:
         info["finished"] = time.time()
         save_info()
         save_checkpoint(run_dir / "checkpoints" / f"{agent_steps:016d}.pt", net, opt, vocab, agent_steps, update, ema=ema)
+        if act is not None:  # (--act-ema: the average beside it, for the resume)
+            act.save(run_dir, vocab, agent_steps, update)
         if xopt is not None:
             try:
                 save_exploiter_opt(xopt, run_dir, x_update, x_since)

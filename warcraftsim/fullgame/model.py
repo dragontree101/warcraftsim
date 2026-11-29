@@ -31,6 +31,11 @@ def _order_temp_default(state, prefix, *_):
 
 
 VALID_BITS = 20  # (unit_valid's bits: what herodata.order_needs can ask of a unit, 0..19)
+# --value-bins' defaults: the returns' range and the Gaussian's width in bins. A state's return is about
+# gamma^(T-t) * outcome - shaping * phi_t (the shaping telescopes: its potential, the material lead over
+# --shaping-scale, comes back at the end); fgself-267/268's 51,000 games ended with leads of -10.6..+10.4, values
+# -5.2..+4.9 (99.8% within -3.3..+3.5) at --shaping 0.5: [-6, 6] clips none of them
+VALUE_MIN, VALUE_MAX, VALUE_SIGMA = -6.0, 6.0, 0.75
 
 
 class FullGameNet(nn.Module):
@@ -40,7 +45,8 @@ class FullGameNet(nn.Module):
                  layers: int = 3, dropout: float = 0.0, memory: bool = False, target_temperature: float = 1.0,
                  priv: int = 0, order_temperature: float = 1.0, bins: int = 128, z: int = 0, gx: int = 0,
                  valid: int = 0, vparts: int = 0, ghost: bool = False, privileged: bool = False, fine: int = 0,
-                 vtax: int = 0, vmana: int = 0, obsfull: int = 0, omask: int = 0):
+                 vtax: int = 0, vmana: int = 0, obsfull: int = 0, omask: int = 0, vbins: int = 0,
+                 vmin: float = VALUE_MIN, vmax: float = VALUE_MAX, vsigma: float = VALUE_SIGMA):
         super().__init__()
         if obsfull and fx.OBS_FULL != int(obsfull):  # (--obs-full: its block travels in the config, so the features'
             fx.set_obs_full(int(obsfull))             # width is the network's in any process that builds it)
@@ -51,7 +57,9 @@ class FullGameNet(nn.Module):
                            **({"vparts": vparts} if vparts else {}), **({"ghost": True} if ghost else {}),
                            **({"privileged": True} if privileged else {}), **({"fine": int(fine)} if fine > 1 else {}),
                            **({"vtax": int(vtax)} if vtax else {}), **({"vmana": 1} if vmana else {}),
-                           **({"obsfull": int(obsfull)} if obsfull else {}), **({"omask": int(omask)} if omask else {}))
+                           **({"obsfull": int(obsfull)} if obsfull else {}), **({"omask": int(omask)} if omask else {}),
+                           **({"vbins": int(vbins), "vmin": float(vmin), "vmax": float(vmax), "vsigma": float(vsigma)}
+                              if vbins else {}))
         if vmana:  # (--full-vocab's mask bits travel in the config: the actors' networks are built from it and a state
             # dict, never by set_valid, and a bit only the learner checks is a -1e9 log-probability in the update)
             from .fullvocab import mana_steps
@@ -95,7 +103,21 @@ class FullGameNet(nn.Module):
         # the value of the state for reinforcement learning (fullgame/selfplay.py; behavior cloning
         # leaves it untrained)
         # (--reward-parts: one value per reward, outcome, shaping, strategy; the value is their sum)
-        self.value_head = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, max(1, int(vparts))))
+        # (--value-bins K: HL-Gauss, Farebrother et al. 2024, "Stop Regressing": K logits per part over K bins uniform on
+        # [vmin, vmax], trained by cross-entropy on the return's Gaussian-smoothed histogram (hl_gauss_target); the value
+        # every consumer reads, the actors' GAE and UPGO among them, is its expectation over the bins' centres, as a
+        # scalar per part as before. The centres and edges are derived from the config: buffers, not saved)
+        self.vbins = int(vbins)
+        if self.vbins == 1:
+            raise ValueError("vbins: 0 (a scalar value) or at least 2 bins")
+        self.value_head = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, max(1, int(vparts)) * max(1, self.vbins)))
+        if self.vbins:
+            if not float(vmax) > float(vmin) or not float(vsigma) > 0:
+                raise ValueError(f"value bins over [{vmin}, {vmax}] with sigma {vsigma}: need vmax > vmin, sigma > 0")
+            edges = torch.linspace(float(vmin), float(vmax), self.vbins + 1)
+            self.register_buffer("value_edges", edges, persistent=False)
+            self.register_buffer("value_centers", (edges[:-1] + edges[1:]) / 2, persistent=False)
+            self.value_sigma = float(vsigma) * (float(vmax) - float(vmin)) / self.vbins  # (in the returns' units)
         if privileged:  # (a privileged view, the global vector's last flag: the policy reads the privileged block too;
             # zero at first)
             self.priv_pol = nn.Sequential(nn.Linear(self.priv - self.vtax, d), nn.ReLU(), nn.Linear(d, d))
@@ -214,7 +236,7 @@ class FullGameNet(nn.Module):
             bits = torch.cat([bits, e[..., it:it + 6 * fx.HERO_ITEM_F:fx.HERO_ITEM_F] > 0.5]  # inside a graph's capture)
                              + [(mana >= s - 0.5).unsqueeze(-1) for s in self.valid_mana], -1)
         need = self.valid_need[typ.long()]
-        ok = torch.ones(need.shape, dtype=torch.bool, device=need.device)
+        ok = torch.ones_like(need, dtype=torch.bool)  # (like `need`: under torch.func.vmap a stacked slot's, --infer-past-stack)
         for j in range(bits.shape[-1]):
             ok &= ~((need == j) & ~bits[..., j:j + 1])
         return ok
@@ -243,7 +265,12 @@ class FullGameNet(nn.Module):
                 pad = torch.where(pad, torch.full_like(kb, float("-inf")), kb)
             else:
                 pad = pad + kb
-        out = self.transformer(tok, src_key_padding_mask=pad)
+        if self.transformer.layers[0].self_attn.batch_first:
+            out = self.transformer(tok, src_key_padding_mask=pad)
+        else:  # (paststack.PastStack's network: the tokens [L, N, d] in memory. Under torch.func.vmap a linear layer folds
+            # a contiguous input's leading dimensions into rows; the attention's transposed [L, N, d] view it does not, and
+            # the batched weights were copied once per token: S x L copies of each in-projection's)
+            out = self.transformer(tok.transpose(0, 1).contiguous(), src_key_padding_mask=pad).transpose(0, 1)
         return out[:, 0], out[:, 1:]
 
     def context(self, g, h=None):
@@ -292,9 +319,9 @@ class FullGameNet(nn.Module):
         if avail is not None:  # [N, n_orders]: what the player can pay for now
             allowed &= avail[:, None, :].bool()
         if ent is not None and self.config.get("valid"):
-            allowed[..., self.valid_cols] &= self.unit_valid(ent[:, :O], typ[:, :O])
+            allowed = _and_cols(allowed, self.valid_cols, self.unit_valid(ent[:, :O], typ[:, :O]))
         if self.omask and ent is not None and emask is not None:
-            allowed[..., self.ptr_cols] &= self.target_any(ent, typ, self._targetable(emask, ent), O)
+            allowed = _and_cols(allowed, self.ptr_cols, self.target_any(ent, typ, self._targetable(emask, ent), O))
         allowed[..., 0] = True  # no order: always
         return logits.masked_fill(~allowed, NEG)
 
@@ -378,14 +405,28 @@ class FullGameNet(nn.Module):
         h = z + self.fine_x(x.clamp(min=0).long()) + self.fine_y(y.clamp(min=0).long())
         return self.point_f(h) / self.target_temp
 
-    def value_parts(self, g, glob=None):
-        """[N, parts] (one: the value)."""
+    def value_out(self, g, glob=None):
+        """(the value per part [N, parts], with --value-bins the logits [N, parts, bins] it is the expectation of, else
+        None). The bins' head in fp32 (autocast off: a bf16 logit near 30 rounds to steps of 0.125, and the expectation
+        weighs bins whose logits differ by less); without bins the head as before."""
         if self.priv and glob is not None:  # (the privileged block: what the player does not see)
             p = glob[..., -self.priv:].to(g.dtype)
             g = g + self.priv_proj(p[..., :self.priv - self.vtax])
             if self.vtax:  # (--value-tax: and the game's taxes)
                 g = g + self.tax_proj(p[..., self.priv - self.vtax:])
-        return self.value_head(g)
+        if not self.vbins:
+            return self.value_head(g), None
+        with torch.autocast(g.device.type, enabled=False):
+            lg = self.value_head(g.float()).float().unflatten(-1, (-1, self.vbins))
+            return (torch.softmax(lg, -1) * self.value_centers).sum(-1), lg
+
+    def value_parts(self, g, glob=None):
+        """[N, parts] (one: the value; --value-bins: the expectation over the bins)."""
+        return self.value_out(g, glob)[0]
+
+    def value_logits(self, g, glob=None):
+        """--value-bins: the value's logits [N, parts, bins] (None without bins)."""
+        return self.value_out(g, glob)[1]
 
     def value(self, g, glob=None):
         return self.value_parts(g, glob).sum(-1)
@@ -394,6 +435,13 @@ class FullGameNet(nn.Module):
         """Which targets each order uses: (pointer [N, O], point [N, O]) booleans."""
         kind = self.order_kind[order.long()]
         return kind == fx.UNIT, (kind == fx.POINT) | (kind == fx.TREE)
+
+
+def _and_cols(allowed, cols, ok):
+    """allowed [..., C] (bool) with its columns `cols` [K] (distinct) and-ed with ok [..., K]: `allowed[..., cols] &= ok`
+    as a scatter, the same booleans. (The indexed in-place form fails under torch.func.vmap with a stacked slot's `cols`,
+    --infer-past-stack: advanced indexing after an ellipsis puts the indexed dimension first there.)"""
+    return allowed & torch.ones_like(allowed).scatter(-1, cols.expand(ok.shape), ok)
 
 
 def arch_key(config: dict) -> str:
@@ -418,19 +466,42 @@ def _logp(logits, x):
     return torch.log_softmax(logits.float(), -1).gather(-1, x.long().unsqueeze(-1)).squeeze(-1)
 
 
-def _gumbel_argmax(logits, generator=None, shared=None):
+def _gumbel_argmax(logits, generator=None, shared=None, noise=None):
     """A sample from softmax(logits): the argmax of logits plus Gumbel noise (fewer kernels and no
     Python bookkeeping, unlike torch.distributions; the network calls are latency-bound). `generator`:
     a random generator of the caller's (an inference thread next to a learner's: graph captures).
     `shared` [N] (bool): those rows' units [N, O, C] draw with one noise vector for all of them (common
     random numbers): each unit's own distribution is unchanged, but units that want about the same
-    choose the same (one target point for a group: with a draw each, a group's points scattered)."""
-    u = torch.rand(logits.shape, device=logits.device, generator=generator)
-    if shared is not None:
-        one = torch.rand((logits.shape[0], 1) + tuple(logits.shape[2:]), device=logits.device, generator=generator)
-        u = torch.where(shared.view((-1,) + (1,) * (logits.dim() - 1)), one.expand_as(u), u)
-    u = u.clamp_(1e-10, 1.0 - 1e-7)
+    choose the same (one target point for a group: with a draw each, a group's points scattered).
+    `noise` (u [N, O, C], one [N, 1, C] or None): the uniform draws, made by the caller (noise_shapes; --infer-past-stack
+    draws them outside torch.func.vmap, where torch.compile cannot trace a draw from a generator), used as these would be."""
+    if noise is None:
+        u = torch.rand(logits.shape, device=logits.device, generator=generator)
+        if shared is not None:
+            one = torch.rand((logits.shape[0], 1) + tuple(logits.shape[2:]), device=logits.device, generator=generator)
+            u = torch.where(shared.view((-1,) + (1,) * (logits.dim() - 1)), one.expand_as(u), u)
+        u = u.clamp_(1e-10, 1.0 - 1e-7)
+    else:
+        u, one = noise
+        if shared is not None:
+            u = torch.where(shared.view((-1,) + (1,) * (logits.dim() - 1)), one.expand_as(u), u)
+        u = u.clamp(1e-10, 1.0 - 1e-7)
     return (logits.float() - torch.log(-torch.log(u))).argmax(-1)
+
+
+NOISE_ROLES = ("order", "tgt", "x", "y", "fine")  # (act's draws, in its order: noise_shapes)
+
+
+def noise_shapes(net: "FullGameNet", N: int, E: int) -> dict[str, tuple]:
+    """act's draws for N rows of E entities -> {role: (u's shape, one's shape)}: the order's (one: unused, there is no
+    shared draw for it), the target unit's, the point's x and y, and with a fine head of features.FINE's size its
+    sub-cell (fine_head). For act(noise=...): each role's (u, one) drawn uniform on [0, 1)."""
+    O = min(fx.MAX_OWN, E)
+    out = {"order": ((N, O, net.config["n_orders"]), (N, 1, net.config["n_orders"])), "tgt": ((N, O, E), (N, 1, E)),
+           "x": ((N, O, net.bins), (N, 1, net.bins)), "y": ((N, O, net.bins), (N, 1, net.bins))}
+    if fine_head(net):
+        out["fine"] = ((N, O, fx.FINE * fx.FINE), (N, 1, fx.FINE * fx.FINE))
+    return out
 
 
 def _entropy(logits):
@@ -487,7 +558,7 @@ def _in_fp32(device_type: str | None, fn, *args, **kw):
 
 
 def act(net: FullGameNet, ent, typ, cur, mask, glob, n_own, avail=None, h=None, generator=None, shared=None,
-        guide=None, heads_fp32: bool = False) -> dict:
+        guide=None, heads_fp32: bool = False, noise: dict | None = None) -> dict:
     """Sample every own unit's order and targets (the first O = min(MAX_OWN, E) entities; the
     orders each unit type got in the demonstrations). -> order, tgt, bx, by (point indices: sample_points), logp [N, O] (the
     action's log-probability per unit: order, plus the targets that order uses; 0 for padding)
@@ -501,7 +572,9 @@ def act(net: FullGameNet, ent, typ, cur, mask, glob, n_own, avail=None, h=None, 
     `heads_fp32` (--infer-precision bf16-mixed): in a bf16 autocast region only the trunk (the encoders, the transformer,
     the memory core) in bf16, every head (the order; the target's conditioning, query, key and pointer; the point's x
     and y; the value) in fp32 (_in_fp32): bf16 rounds its outputs, a logit near 30 (the point and pointer heads' are) to
-    steps of 0.125-0.25 and a value near 0.5 to 0.004. Without autocast it changes nothing."""
+    steps of 0.125-0.25 and a value near 0.5 to 0.004. Without autocast it changes nothing.
+    `noise` ({role: (u, one)} of noise_shapes' shapes; None: drawn here from `generator`): the sampling's uniform draws
+    made by the caller (--infer-past-stack: outside torch.func.vmap); the same samples as these draws would give here."""
     h_in = h
     g, u = net.encode(ent, typ, cur, mask, glob)
     g, h = net.context(g, h)
@@ -518,11 +591,15 @@ def act(net: FullGameNet, ent, typ, cur, mask, glob, n_own, avail=None, h=None, 
         free = _in_fp32(heads32, net.order_logits, g0, u0[:, :O], typ, n_own, avail=avail, ent=ent, emask=emask)
         w = guide.to(logits.dtype)[:, None, None]
         logits = torch.where(w != 1, free + w * (logits - free), logits)
-    def sample(lg):
-        return _gumbel_argmax(lg, generator, shared)
+    roles = iter(NOISE_ROLES[1:])  # (the targets' draws in order: the unit, x, y, the sub-cell)
+
+    def sample(lg):  # (without `noise` the call as before: a sampler swapped in by a study or a test takes three)
+        if noise is None:
+            return _gumbel_argmax(lg, generator, shared)
+        return _gumbel_argmax(lg, generator, shared, noise[next(roles)])
     # (the order itself with a draw of its own per unit: one draw for all made a side's similar units take a rare
     # order together or not at all: every worker builds a farm, or none does; the A/B of 2026-10-12)
-    order = _gumbel_argmax(logits, generator)
+    order = _gumbel_argmax(logits, generator) if noise is None else _gumbel_argmax(logits, generator, None, noise["order"])
     ptr, xl, z = _in_fp32(heads32, net.target_logits, g, u, mask, order, ent, typ)
     tgt = sample(ptr)
     bx, by, lp_pt = _in_fp32(heads32, sample_points, net, z, xl, sample)  # (with --fine-points: point indices, the
@@ -555,10 +632,11 @@ def evaluate(net: FullGameNet, ent, typ, cur, mask, glob, n_own, order, tgt, bx,
     if fl is not None:
         lp_pt = lp_pt + _logp(fl, f.clamp(min=0))
     logp = _logp(logits, order) + uses_ptr * _logp(ptr, tgt) + uses_pt * lp_pt
-    vp = net.value_parts(g, glob)
+    vp, vl = net.value_out(g, glob)  # (--value-bins: "vlogits" [N, parts, bins] for the loss, the value their expectation)
     return {"logp": logp, "entropy": _entropy(logits), "logits": logits, "value": vp.sum(-1), "g": g, "u": u,
             "ptr": ptr, "xl": xl, "yl": yl, "uses_ptr": uses_ptr, "uses_pt": uses_pt,
-            **({"fl": fl} if fl is not None else {}), **({"vparts": vp} if net.config.get("vparts") else {})}
+            **({"fl": fl} if fl is not None else {}), **({"vparts": vp} if net.config.get("vparts") else {}),
+            **({"vlogits": vl} if vl is not None else {})}
 
 
 def anchor_kl(ev: dict, ev_ref: dict, mode: str = "reverse"):
@@ -609,8 +687,10 @@ def trained(state: dict, net: FullGameNet) -> dict:
 
 def adapt_config(config: dict) -> dict:
     """A checkpoint's config as this run's inputs read it (features.set_inputs): the clock's numbers in the
-    global vector (inputs 2: features.GX, between the strategy block and the privileged one) added."""
+    global vector (inputs 2: features.GX, between the strategy block and the privileged one) added, and --inputs-summary's
+    after them as the process has them (added, or dropped)."""
     config = dict(config)
+    privileged_had = bool(config.get("privileged"))  # (its GX numbers' layout: the flag last, features.gx_parts)
     if fx.F > fx.A_MEM and fx.INPUTS >= 3 and not config.get("ghost"):  # (inputs 3: the remembered enemies hidden from
         config["ghost"] = True                                            # a network before them)
     if fx.PRIVILEGED and not config.get("privileged"):  # (the privileged path, zero at first)
@@ -623,7 +703,15 @@ def adapt_config(config: dict) -> dict:
         # process's features to its width, and the run's own network and rows no longer fit them)
         config.pop("obsfull")
     gx = config.get("gx", 0)
-    if fx.GX > gx:
+    clock, summ, flag = fx.gx_parts(gx, privileged_had)
+    want = fx.SUM_F if fx.SUMMARY and fx.INPUTS >= 2 else 0
+    if summ != want:  # (--inputs-summary: its numbers as the process has them, after the clock; the clock and the flag
+        # grown as below. A network with them in a process without: it reads the rows without them, as one with more
+        # unit inputs reads those it has, load)
+        new = max(clock, 3 if fx.INPUTS >= 2 else 0) + want + max(flag, int(fx.PRIVILEGED))
+        config["G"] += new - gx
+        config["gx"] = new
+    elif fx.GX > gx:
         config["G"] += fx.GX - gx
         config["gx"] = fx.GX
     z = config.get("z", 0)
@@ -646,6 +734,7 @@ def configure_for(path) -> None:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     c, vocab = ck["config"], ck.get("vocab") or {}
     fx.set_inputs(3 if c.get("ghost") else 2 if c.get("gx", 0) >= 3 else 1, bool(c.get("privileged")))
+    fx.set_inputs_summary(int(fx.gx_parts(c.get("gx", 0), bool(c.get("privileged")))[1] > 0))  # (--inputs-summary)
     fx.set_masks(bool(c.get("valid")), bool(c.get("valid")))
     neutral = int(bool(vocab.get("neutral")))
     if neutral and "allowed" in ck.get("model", {}):  # (--neutral 2: no unit type may buy a mercenary)
@@ -677,13 +766,26 @@ def glob_layout(ck: dict) -> tuple[dict, int, int, int]:
     return config, config.get("gx", 0), config.get("z", 0), config["G"]
 
 
-def grow_glob(w: torch.Tensor, config: dict, gx_old: int, z_old: int, G_old: int) -> torch.Tensor:
+def grow_glob(w: torch.Tensor, config: dict, gx_old: int, z_old: int, G_old: int,
+              privileged_old: bool | None = None) -> torch.Tensor:
     """glob.0.weight (or Adam's state of it) read as [known | strategy block | clock] by a network of G_old inputs,
     for `config`'s: the grown parts zeros, where they are (the strategy block's end, and the end). (Its width tells
-    where the old privileged block began: --value-tax may have grown that block too.)"""
+    where the old privileged block began: --value-tax may have grown that block too.) With --inputs-summary's numbers
+    on either side (features.gx_parts; `privileged_old`: the old config's "privileged", None: `config`'s): the clock's,
+    the summary's and the privileged flag's columns each where they go, the summary's grown with zeros or cut."""
     at = w.shape[1] - gx_old  # (the strategy block's end)
     dz, dg = config.get("z", 0) - z_old, config.get("gx", 0) - gx_old
-    return torch.cat([w[:, :at], w.new_zeros(w.shape[0], dz), w[:, at:], w.new_zeros(w.shape[0], dg)], 1)
+    priv_new = bool(config.get("privileged"))
+    old = fx.gx_parts(gx_old, priv_new if privileged_old is None else privileged_old)
+    new = fx.gx_parts(config.get("gx", 0), priv_new)
+    if not (old[1] or new[1]):  # (no summary numbers: as before)
+        return torch.cat([w[:, :at], w.new_zeros(w.shape[0], dz), w[:, at:], w.new_zeros(w.shape[0], dg)], 1)
+    parts, k = [w[:, :at], w.new_zeros(w.shape[0], dz)], at
+    for n_old, n_new in zip(old, new):  # (the clock, the summary, the flag: each kept as far as both have it)
+        keep = min(n_old, n_new)
+        parts += [w[:, k:k + keep], w.new_zeros(w.shape[0], n_new - keep)]
+        k += n_old
+    return torch.cat(parts, 1)
 
 
 def load(path, device="cpu", memory: bool | None = None, vocab: dict | None = None) -> tuple[FullGameNet, dict]:
@@ -714,9 +816,10 @@ def load(path, device="cpu", memory: bool | None = None, vocab: dict | None = No
     elif w is not None and w.shape[1] > fx.F:  # (a run with fewer inputs: those it has)
         state = {**state, "ent.weight": w[:, :fx.F]}
     w = state.get("glob.0.weight")
-    if w is not None and w.shape[1] < config["G"] - config.get("priv", 0):  # what the policy reads, [known | strategy
-        # block | clock]: grown parts zeros
-        state = {**state, "glob.0.weight": grow_glob(w, config, gx_old, z_old, G_old)}
+    if w is not None and w.shape[1] != config["G"] - config.get("priv", 0):  # what the policy reads, [known | strategy
+        # block | clock]: grown parts zeros (--inputs-summary's numbers cut in a process without them)
+        state = {**state, "glob.0.weight": grow_glob(w, config, gx_old, z_old, G_old,
+                                                     bool(ck["config"].get("privileged")))}
     if not net.vtax:  # (a network trained with --value-tax, in a run without: its value without the taxes)
         state = {k: v for k, v in state.items() if not k.startswith("tax_proj.")}
     if not net.obsfull:  # (one trained with --obs-full, in a process without it: adapt_config)
@@ -857,11 +960,80 @@ def prune_allowed(net: FullGameNet, vocab: dict) -> int:
     return n
 
 
+VALUE_INIT_WIDTH = 0.5  # (--value-init-width: the binned head's first histograms' width, the returns' units: bin_value)
+
+
+def hl_gauss_target(y: torch.Tensor, edges: torch.Tensor, sigma: float) -> torch.Tensor:
+    """HL-Gauss's target (Farebrother et al., ICML 2024): the return `y` [...] as a histogram over the bins between
+    `edges` [K + 1] -> [..., K], summing to 1: a Gaussian of width `sigma` (the returns' units) around y clipped to the
+    edges' span, integrated over each bin (its CDF's differences) and renormalized to the span. Its mean is y while y
+    is 4 sigma or more inside the span (at 3 sigma 0.004 sigma short); nearer an edge the Gaussian is cut there and its
+    mean falls inside (by ~0.9 sigma at the edge itself). Static shapes, no host syncs: the CUDA-graph update computes it."""
+    y = torch.clamp(y.float(), min=edges[0], max=edges[-1])
+    cdf = torch.special.erf((edges - y.unsqueeze(-1)) * (1.0 / (math.sqrt(2.0) * float(sigma))))
+    return (cdf[..., 1:] - cdf[..., :-1]) / (cdf[..., -1:] - cdf[..., :1])
+
+
+def value_ce(net: FullGameNet, logits: torch.Tensor, ret: torch.Tensor) -> torch.Tensor:
+    """--value-bins: HL-Gauss's cross-entropy per step [N] of the value's `logits` [N, parts, bins] (evaluate's
+    "vlogits") against the returns `ret`, [N] (one part) or [N, parts]; summed over the parts as the squared errors are."""
+    y = ret if ret.dim() == logits.dim() - 1 else ret.unsqueeze(-1)
+    t = hl_gauss_target(y, net.value_edges, net.value_sigma)
+    return -(t * torch.log_softmax(logits.float(), -1)).sum(-1).sum(-1)
+
+
+def gaussian_logits(w: torch.Tensor, b: torch.Tensor, centers: torch.Tensor, width: float) -> tuple:
+    """The logit layer whose softmax over the bins' `centers` [K] is a Gaussian of `width` around the scalar layer's
+    value (w [P, d], b [P]: v = w h + b per part) for every input h: logit_k = (c_k v - c_k^2 / 2) / width^2, which is
+    -(c_k - v)^2 / (2 width^2) plus v^2 / (2 width^2), the same for every bin (softmax drops it), so the layer is linear
+    in h -> (weight [P * K, d], bias [P * K]), part by part."""
+    c, s2 = centers.to(w), float(width) ** 2
+    W = (c[None, :, None] * w[:, None, :] / s2).reshape(-1, w.shape[1])
+    B = ((c[None, :] * b[:, None] - c[None, :] ** 2 / 2) / s2).reshape(-1)
+    return W, B
+
+
+def bin_value(net: FullGameNet, bins: int, vmin: float = VALUE_MIN, vmax: float = VALUE_MAX, sigma: float = VALUE_SIGMA,
+              width: float = VALUE_INIT_WIDTH) -> FullGameNet:
+    """--value-bins: `net`'s scalar value head as HL-Gauss's `bins` logits per part -> a new network (`net` itself when
+    it has these bins already; other bins: ValueError). The hidden layer as it was; the last layer gaussian_logits' of
+    the old one, so the expected value the actors' GAE reads is the old value from the first step, state by state (to
+    ~1e-4 while |v| <= vmax - 4 width, 2e-3 at 3 width: the edge cuts the Gaussian; fgself-267/268's values were 99.8%
+    within +-3.5, at width 0.5 inside 4). Zero logits instead (uniform: every value the
+    range's centre) would have the advantages without the outcome for the first ~100 updates: with lambda 0.95 the
+    value learns ~20 steps back per update, the games are ~1,900 steps long. `width` against the HL-Gauss target's sigma
+    (0.089 at 101 bins on [-6, 6]): a head as sharp as the target would need logit gaps of ~63 for a second mode one
+    return away, which Adam's ~lr-sized steps would take thousands of updates to make; at 0.5 the gap is 2. For this
+    layer the cross-entropy's gradient into its input is exactly the squared error's times 1 / width^2:
+    sum_k (p_k - t_k) W_k = w (E_p[c] - E_t[c]) / width^2 (--vf-coef 0.5 * width^2 pulls on the trunk as before)."""
+    want = {"vbins": int(bins), "vmin": float(vmin), "vmax": float(vmax), "vsigma": float(sigma)}
+    if net.vbins:
+        have = {k: net.config.get(k) for k in want}
+        if have != want:
+            raise ValueError(f"a network with value bins {have}, not {want}")
+        return net
+    if not float(width) > 0:
+        raise ValueError(f"value bins' first width {width}: above 0")
+    new = FullGameNet(**{**net.config, **want}).to(net.order_kind.device)
+    state = net.state_dict()
+    w, b = state.pop("value_head.2.weight"), state.pop("value_head.2.bias")
+    missing, unexpected = new.load_state_dict(state, strict=False)
+    if unexpected or set(missing) != {"value_head.2.weight", "value_head.2.bias"}:
+        raise RuntimeError(f"bin_value: missing {missing}, unexpected {unexpected}")
+    with torch.no_grad():
+        W, B = gaussian_logits(w.double(), b.double(), new.value_centers.double(), width)
+        new.value_head[2].weight.copy_(W)
+        new.value_head[2].bias.copy_(B)
+    return new.train(net.training)
+
+
 def split_value(net: FullGameNet, parts: int) -> FullGameNet:
     """--reward-parts: `net`'s value head with one output per reward (the first is the old value, the others zero:
     their sum plays as before) -> a new network."""
     if net.config.get("vparts", 0) >= parts:
         return net
+    if net.vbins:  # (selfplay refuses the pair: the exploiters' batches have no returns per part to fit histograms to)
+        raise ValueError("--reward-parts with --value-bins: not supported")
     config = {**net.config, "vparts": parts}
     new = FullGameNet(**config).to(net.order_kind.device)
     state = net.state_dict()

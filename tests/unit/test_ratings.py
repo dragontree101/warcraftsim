@@ -189,3 +189,45 @@ def test_variances_without_lapack():
         h = a @ a.T + n * np.eye(n)
         assert np.allclose(ratings._inverse_diagonal(h), np.diag(np.linalg.inv(h)), rtol=1e-10)
     assert ratings._inverse_diagonal(np.array([[1.0, 2.0], [2.0, 1.0]])) is None  # (not positive definite)
+
+
+def test_soup_names():
+    from warcraftsim.dashboard.ratings import checkpoint_name, policy_of
+    assert checkpoint_name("runs/fullgame/soups/soup-2026-11-26.pt") == "soup avg soup-2026-11-26"
+    assert checkpoint_name("vs soups/soup-2026-11-26.pt") == "soup avg soup-2026-11-26"
+    assert checkpoint_name("vs fullgame/soup-2026-11-26.pt") == "soup avg soup-2026-11-26"
+    assert checkpoint_name("vs fullgame/other.pt") is None
+    assert policy_of("soup avg soup-2026-11-26")["kind"] == "average"
+
+
+def test_soup_is_trained_on_shops(tmp_path):
+    from warcraftsim.dashboard.ratings import Ratings
+    assert Ratings(tmp_path)._neutral("soup") > 0
+
+
+def test_by_rules_splits_policies_by_their_folders_rule_set(tmp_path):
+    """The second fit (by_rules): a policy's games in a folder with --econ-masks bits from 512 on are a player of its own
+    ("<name> @r<masks>"), the pooled table unchanged; the AI's players stay one."""
+    import json as _json
+    t0 = ratings.SHOPS_SINCE + 100
+    for run, masks in (("fgself-900", 511), ("fgself-901", 8191)):
+        d = tmp_path / run
+        d.mkdir()
+        (d / "run.json").write_text(_json.dumps({"created": t0, "config": {"map": "(2)EchoIsles", "econ_masks": str(masks),
+                                                                           "neutral": 2}}))
+        rows = [{"eval": True, "eval_key": "runs/fgself-899/averaged/ema-1.pt", "opponent": "script:ai-insane (real)",
+                 "outcome": 1.0 if i % 4 else -1.0, "time": t0 + i, "race": "human", "opponent_race": "orc"}
+                for i in range(20)]
+        (d / "episodes.jsonl").write_text("".join(_json.dumps(r) + "\n" for r in rows))
+    (tmp_path / "fgself-899").mkdir()
+    (tmp_path / "fgself-899" / "run.json").write_text(_json.dumps({"created": t0, "config": {"map": "(2)EchoIsles",
+                                                                                              "neutral": 2}}))
+    r = ratings.Ratings(tmp_path)
+    r.scan()
+    t = r.table()
+    name = "fgself-899 avg ema-1"
+    assert [p["games"] for p in t["players"] if p["name"] == name] == [40]  # (pooled: both folders' games)
+    entries = t["by_rules"][name]
+    assert [e["rules"] for e in entries] == [0, 8191] and [e["games"] for e in entries] == [20, 20]
+    assert ratings.ruled(ratings.ANCHOR, 8191) == ratings.ANCHOR and ratings.ruled(name, 0) == name
+    assert ratings._rules("1023") == 1023 and ratings._rules(511) == 0 and ratings._rules(None) == 0

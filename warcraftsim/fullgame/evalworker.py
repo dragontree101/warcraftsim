@@ -131,12 +131,19 @@ def run_config(run_dir: Path, host: str, games: int, start_update) -> tuple[dict
            "scripted_reset": _flag(c.get("scripted_reset", 0)), "native_obs": _flag(c.get("native_obs", 1)),
            "game_nice": num("game_nice", 10, int), "game_cuts": exact_cuts(num("game_cuts", 0, int)) or None,  # (never approximations)
            "features": num("features", fx.F, int), "inputs": num("inputs", 1, int),  # (--inputs, the masks)
+           "inputs_summary": num("inputs_summary", 0, int),  # (--inputs-summary: the global vector's width)
            "tech_mask": num("tech_mask", 0, int), "valid_mask": num("valid_mask", 0, int), "neutral": num("neutral", 0, int), "macros": num("macros", 0, int), "spells": num("spells", 0, int), "shop_items": num("shop_items", 0, int), "full_vocab": num("full_vocab", 0, int), "obs_full": num("obs_full", 0, int), "fine_points": num("fine_points", 0, int),
            "macros_off": "" if c.get("macros_off") in (None, "None") else str(c.get("macros_off")),
            "econ_masks": num("econ_masks", 0, int),
            "order_masks": num("order_masks", 0, int),  # (--order-masks: the view's toggles; model.load the networks')
            "value_tax": num("value_tax", 0, int),  # (--value-tax: the rows' width; the taxes zeros in evaluation games)
            "eval_human": num("eval_human", 0, int),
+           # (--expand-lesson-reserve: a rule of the agent's, the same in the evaluation games: play_one's savers. No lessons)
+           "expand_lesson_from": num("expand_lesson_from", 0.0), "expand_lesson_share": num("expand_lesson_share", 1.0),
+           "expand_lesson_reserve": num("expand_lesson_reserve", 0, int), "lesson_time_scale": num("lesson_time_scale", 0.0),
+           # (--expand-lesson-until: nothing kept for the hall after it, the savers' rule too; missing here, fgself-256's
+           # games on the laptop kept the hall's cost past its 660 s while the run's own evaluation games stopped)
+           "expand_lesson_until": num("expand_lesson_until", 0.0),
            "privileged": num("opsd_share", 0.0) > 0 or num("opsd_coef", 0.0) > 0,  # (the networks' channels only)
            "scenarios": [], "scenario_share": 0.0,  # (training games only)
            "eval_ai": [d for d in c.get("eval_ai", "normal,insane").split(",") if d],
@@ -207,8 +214,10 @@ def worker_main(wid: int, cfg: dict, games: int, keys: dict, host: str, q, stop)
         threading.Thread(target=_follow_gauntlet, args=(cfg, stop), daemon=True).start()
     fx.ACTIVE_F = cfg["features"]
     fx.set_geometry(*cfg["map_geometry"])
+    fx.set_bounds(cfg.get("map_bounds"))  # (--order-masks bit 16: the map's bounds; None without it)
     fx.set_z(cfg.get("z_dim", 0))
     fx.set_inputs(cfg.get("inputs", 1), bool(cfg.get("privileged")))
+    fx.set_inputs_summary(cfg.get("inputs_summary", 0))  # (--inputs-summary: the global vector's width)
     fx.set_masks(cfg.get("tech_mask", 0), cfg.get("valid_mask", 0))
     fx.set_neutral(cfg.get("neutral", 0))
     fx.set_macros(int(cfg.get("macros", 0) or 0))
@@ -317,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     fx.ACTIVE_F = cfg["features"]
     os.environ["WARCRAFTSIM_FEATURES"] = str(cfg["features"])
     fx.set_inputs(cfg["inputs"], bool(cfg["privileged"]))  # (before the networks: model.load gives older ones the new inputs)
+    fx.set_inputs_summary(cfg.get("inputs_summary", 0))  # (--inputs-summary: before the networks too)
     fx.set_masks(cfg["tech_mask"], cfg["valid_mask"])
     fx.set_neutral(cfg["neutral"])
     fx.set_macros(int(cfg.get("macros", 0) or 0))
@@ -333,7 +343,10 @@ def main(argv: list[str] | None = None) -> int:
     if parse_duel_name(cfg["map"]) is None:  # (as selfplay.main: another map's frame; set_geometry exports it)
         from ..data.mapbuild import stock_map_path
         fx.set_geometry(*fx.map_geometry(stock_map_path(cfg["map"])))
+        if cfg.get("order_masks", 0) & fx.EDGE_ORDERS:  # (--order-masks bit 16, as selfplay.main)
+            fx.set_bounds(fx.map_bounds(stock_map_path(cfg["map"])))
     cfg["map_geometry"] = [fx.STARTS, fx.BIN_RANGE]
+    cfg["map_bounds"] = list(fx.MAP_BOUNDS) if fx.MAP_BOUNDS else None
     if a.maps:  # (the frame stays the run's evaluation map's: the policy's)
         from . import mapframe
         cfg["eval_map_pool"] = mapframe.parse_pool(a.maps, cfg["map"])

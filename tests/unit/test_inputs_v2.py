@@ -405,6 +405,21 @@ def test_tech_mask_research_gated_orders(v2):
     assert ok.tolist() == [True, True, True, True, True, True]
 
 
+def test_tech_mask_headhunters_gone_with_the_berserker_upgrade(v2):
+    """The berserker upgrade turns the headhunters: the barracks trains berserkers from then on and the game refuses its
+    headhunter order (bug finder 13: ~148 refused a game in fgself-271's orc games with the upgrade, ~2 without)."""
+    from warcraftsim.fullgame.techtree import tree
+    tree()
+    vocab = {**VOCAB, "orders": [[code("ohun"), fx.IMMEDIATE], [code("otbk"), fx.IMMEDIATE], [code("ogru"), fx.IMMEDIATE]]}
+    base = frozenset({"ogre", "obar", "oalt", "ofor", "otto", "ostr", "osld", "ovln", "obea", "otrb"})
+    ok = fx.TechMask(vocab, "orc").allowed(base, {}, frozenset(), frozenset())
+    assert ok.tolist() == [True, True, False, True]  # (headhunters, no berserkers yet)
+    ok = fx.TechMask(vocab, "orc").allowed(base, {"Robk": 1}, frozenset(), frozenset())
+    assert ok.tolist() == [True, False, True, True]  # (berserkers only; grunts as before)
+    ok = fx.TechMask(vocab, "orc").allowed(base, {}, frozenset(), frozenset({"Robk"}))
+    assert ok.tolist() == [True, True, False, True]  # (under way: headhunters still train)
+
+
 def test_one_of_buildings_once(v2):
     """Each unit samples its own order: a building of a kind once a step, and a second altar (or upgrade building, or
     shop) never while one stands, is a frame or a worker is on its way to build it (audit 8)."""
@@ -846,7 +861,8 @@ def test_expand_macro(v2):
         assert Teacher(0, "human", random.Random(0), {"t": {"htow": 300.0}}).commands(np.stack(guarded + [pal]), player, 320.0, 1) == []
         fx.set_macros_off(["creep", "expand"])  # (--macros-off: the lessons' low-level orders, the macros masked)
         c = Teacher(0, "human", random.Random(0), {"t": {"htow": 300.0}}).commands(np.stack(guarded + [pal] + army), player, 320.0, 1)
-        assert len(c) == 1 and isinstance(c[0], PointOrder) and c[0].order == 851983 and c[0].unit == 80  # (attack-move)
+        assert len(c) == 6 and all(isinstance(o, PointOrder) and o.order == 851983 for o in c) and c[0].unit == 80  # (attack-
+        # move: the hero with the army near it, _early_camp's lesson; the hero alone until 2026-11-27)
         c = Teacher(0, "human", random.Random(0), {"t": {"htow": 300.0}}).commands(np.stack(home), player, 320.0, 1)
         assert len(c) == 1 and isinstance(c[0], Build) and c[0].building == code("htow")  # (the hall itself)
     finally:
